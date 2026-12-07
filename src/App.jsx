@@ -68,6 +68,15 @@ async function mkTrip(id, trip, members, stops, exps) {
   ])
 }
 
+async function delTrip(id) {
+  const B = 'trips/' + id
+  for (const sub of ['members', 'stops', 'expenses']) {
+    const snap = await getDocs(C(`${B}/${sub}`))
+    await Promise.all(snap.docs.map((d) => deleteDoc(D(`${B}/${sub}/${d.id}`))))
+  }
+  await deleteDoc(D(B))
+}
+
 /* ---------- small UI pieces ---------- */
 const useF = (init) => { const [f, s] = useState(init); return [f, (k) => (e) => s((p) => ({ ...p, [k]: e.target.value })), s] }
 const F = ({ l, v, on, t = 'text' }) => (<><label>{l}</label><input type={t} value={v ?? ''} onChange={on} /></>)
@@ -288,7 +297,25 @@ export default function App() {
             <div><div className="mu">Total trip cost</div><b style={{ fontSize: 22 }}>{fmt(tot)}</b></div>
             <div><div className="mu">Avg. per-person spend</div><b style={{ fontSize: 22 }}>{fmt(members.length ? Math.round(tot / members.length) : 0)}</b></div>
           </div>
-          {admin && <button onClick={() => updateDoc(D('trips/' + code), { closed: !trip.closed })}>{trip.closed ? 'Reopen trip' : 'Close trip & finalise'}</button>}
+          {admin && (
+            <div className="r">
+              <button onClick={() => updateDoc(D('trips/' + code), { closed: !trip.closed })}>
+                {trip.closed ? 'Reopen trip' : 'Close trip & finalise'}
+              </button>
+              <button
+                className="g"
+                style={{ color: 'var(--bad)', borderColor: 'var(--bad)' }}
+                onClick={async () => {
+                  if (!window.confirm(`Permanently delete "${trip.name}" for everyone?`)) return
+                  await delTrip(code)
+                  store('ts', (store('ts') || []).filter((x) => x.c !== code))
+                  setCode(null)
+                }}
+              >
+                Delete trip
+              </button>
+            </div>
+          )}
         </div>
         <h2>{trip.closed ? 'Final' : 'Live'} balances</h2>
         <div className="c"><table><thead><tr><th>Person</th><th>Paid</th><th>Consumed</th><th>Net</th></tr></thead><tbody>
@@ -314,7 +341,20 @@ export default function App() {
         <h1>🧭 TripSplit</h1><p className="mu">Plan a route, share costs fairly, settle with the fewest payments.</p>
         <div className="r"><button onClick={() => setModal(<NewTrip />)}>＋ New trip</button><button className="g" onClick={() => setModal(<JoinTrip />)}>Join with code</button><button className="g" onClick={demo}>Load demo trip</button></div>
         <h2>Your trips</h2>
-        {l.length ? l.map((x) => <div className="c r sp" key={x.c}><b>{x.n || x.c}</b><button className="s" onClick={() => open(x.c)}>Open {x.c}</button></div>) : <div className="c mu">No trips yet. Create one or join with a code.</div>}
+        {l.length ? l.map((x) => (
+          <div className="c r sp" key={x.c}>
+            <b>{x.n || x.c}</b>
+            <span className="r">
+              <button className="s" onClick={() => open(x.c)}>Open {x.c}</button>
+              <button className="g s" title="Remove from list" onClick={() => {
+                const next = l.filter((t) => t.c !== x.c)
+                store('ts', next)
+                setCode('')
+                setTimeout(() => setCode(null), 0)
+              }}>✕</button>
+            </span>
+          </div>
+        )) : <div className="c mu">No trips yet. Create one or join with a code.</div>}
       </>
     )
   } else if (T.err) body = <><div className="c bad">{T.err}</div><button className="g" onClick={() => setCode(null)}>← Back</button></>
