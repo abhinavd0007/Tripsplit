@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { db, getUid } from './firebase'
-import { doc, collection, onSnapshot, setDoc, updateDoc, deleteDoc, getDoc, getDocs } from 'firebase/firestore'
+import { doc, collection, onSnapshot, setDoc, updateDoc, deleteDoc, getDoc, getDocs, writeBatch } from 'firebase/firestore'
 
 const MODES = { car: '🚗 Car/Cab', bus: '🚌 Bus', train: '🚆 Train', flight: '✈️ Flight', bike: '🏍️ Bike', walk: '🚶 Walk' }
 const CATS = ['stay', 'food', 'transport', 'activities', 'shopping', 'other']
@@ -68,13 +68,13 @@ async function mkTrip(id, trip, members, stops, exps) {
   ])
 }
 
-async function delTrip(id) {
-  const B = 'trips/' + id
-  for (const sub of ['members', 'stops', 'expenses']) {
-    const snap = await getDocs(C(`${B}/${sub}`))
-    await Promise.all(snap.docs.map((d) => deleteDoc(D(`${B}/${sub}/${d.id}`))))
-  }
-  await deleteDoc(D(B))
+async function mkTrip(id, trip, members, stops, exps) {
+  const B = 'trips/' + id, batch = writeBatch(db)
+  batch.set(D(B), trip)
+  members.forEach((m) => batch.set(D(`${B}/members/${m.id}`), m.d))
+  stops.forEach((x) => batch.set(D(`${B}/stops/${x.id}`), x.d))
+  exps.forEach((e) => batch.set(D(`${B}/expenses/${e.id}`), e.d))
+  await batch.commit()
 }
 
 /* ---------- small UI pieces ---------- */
@@ -93,6 +93,7 @@ function Modal({ title, onSave, onClose, children }) {
 
 export default function App() {
   const [uid, setUid] = useState(null), [code, setCode] = useState(null), [tab, setTab] = useState('route'), [modal, setModal] = useState(null), [authErr, setAuthErr] = useState('')
+  const [busy, setBusy] = useState(false)
   const T = useTrip(code), { trip, members, stops, exps } = T
   useEffect(() => { getUid().then(setUid).catch((e) => setAuthErr(e.message)) }, [])
   useEffect(() => {
@@ -144,15 +145,21 @@ export default function App() {
     )
   }
   const demo = async () => {
-    const u = store('nm') || 'Aman', id = newCode(), mem = (name, joined, role = 'member', id2 = rid()) => ({ id: id2, d: { name, uid: null, role, joined, left: null } })
-    const am = { id: rid(), d: { name: u, uid, role: 'admin', joined: '2026-12-01', left: null } }, R = mem('Riya', '2026-12-01'), K = mem('Karan', '2026-12-01'), N = mem('Neha', '2026-12-04')
-    const P = ['Delhi', 'Jaipur', 'Ajmer', 'Pushkar', 'Udaipur'], md = ['train', 'car', 'car', 'bus', 'car']
-    const st = P.map((n, i) => ({ id: rid(), d: { name: n, ord: i * 100, mode: md[i], arr: '', dep: '', stay: '', notes: '' } }))
-    const x = (title, a, cat, d, p, w, fixed) => ({ id: rid(), d: { title, amt: a * 100, cat, date: '2026-12-0' + d, paidBy: p.id, split: 'equal', fixed: !!fixed, people: w.map((z) => z.id), exact: {} } })
-    const all3 = [am, R, K]
-    await mkTrip(id, { name: 'Rajasthan Trip (demo)', origin: 'Delhi', dest: 'Udaipur', start: '2026-12-01', end: '2026-12-06', cur: 'INR', closed: false }, [am, R, K, N], st,
-      [x('Jaipur hotel', 9000, 'stay', 1, am, all3, 1), x('Dinner in Jaipur', 2400, 'food', 2, R, all3), x('Ajmer cab', 3000, 'transport', 3, am, all3), x('Scooter rental', 1200, 'transport', 4, K, [am, R, K, N]), x('Pushkar lunch', 1000, 'food', 5, N, [am, R, K, N])])
-    store('ts', [...(store('ts') || []), { c: id, n: 'Rajasthan Trip (demo)' }]); open(id)
+    if (busy) return
+    setBusy(true)
+    try {
+      const u = store('nm') || 'Aman', id = newCode(), mem = (name, joined, role = 'member', id2 = rid()) => ({ id: id2, d: { name, uid: null, role, joined, left: null } })
+      const am = { id: rid(), d: { name: u, uid, role: 'admin', joined: '2026-12-01', left: null } }, R = mem('Riya', '2026-12-01'), K = mem('Karan', '2026-12-01'), N = mem('Neha', '2026-12-04')
+      const P = ['Delhi', 'Jaipur', 'Ajmer', 'Pushkar', 'Udaipur'], md = ['train', 'car', 'car', 'bus', 'car']
+      const st = P.map((n, i) => ({ id: rid(), d: { name: n, ord: i * 100, mode: md[i], arr: '', dep: '', stay: '', notes: '' } }))
+      const x = (title, a, cat, d, p, w, fixed) => ({ id: rid(), d: { title, amt: a * 100, cat, date: '2026-12-0' + d, paidBy: p.id, split: 'equal', fixed: !!fixed, people: w.map((z) => z.id), exact: {} } })
+      const all3 = [am, R, K]
+      await mkTrip(id, { name: 'Rajasthan Trip (demo)', origin: 'Delhi', dest: 'Udaipur', start: '2026-12-01', end: '2026-12-06', cur: 'INR', closed: false }, [am, R, K, N], st,
+        [x('Jaipur hotel', 9000, 'stay', 1, am, all3, 1), x('Dinner in Jaipur', 2400, 'food', 2, R, all3), x('Ajmer cab', 3000, 'transport', 3, am, all3), x('Scooter rental', 1200, 'transport', 4, K, [am, R, K, N]), x('Pushkar lunch', 1000, 'food', 5, N, [am, R, K, N])])
+      store('ts', [...(store('ts') || []), { c: id, n: 'Rajasthan Trip (demo)' }]); open(id)
+    } finally {
+      setBusy(false)
+    }
   }
 
   /* ----- route ----- */
@@ -339,7 +346,11 @@ export default function App() {
     body = (
       <>
         <h1>🧭 TripSplit</h1><p className="mu">Plan a route, share costs fairly, settle with the fewest payments.</p>
-        <div className="r"><button onClick={() => setModal(<NewTrip />)}>＋ New trip</button><button className="g" onClick={() => setModal(<JoinTrip />)}>Join with code</button><button className="g" onClick={demo}>Load demo trip</button></div>
+        <div className="r">
+          <button onClick={() => setModal(<NewTrip />)}>＋ New trip</button>
+          <button className="g" onClick={() => setModal(<JoinTrip />)}>Join with code</button>
+          <button className="g" disabled={busy} onClick={demo}>{busy ? 'Creating demo…' : 'Load demo trip'}</button>
+        </div>
         <h2>Your trips</h2>
         {l.length ? l.map((x) => (
           <div className="c r sp" key={x.c}>
