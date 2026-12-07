@@ -386,21 +386,59 @@ export default function App() {
 const CSS = `
 :root{--bg:#f6f6fb;--cd:#fff;--tx:#1a1a2e;--mu:#6b6b80;--pr:#ff8a2b;--nv:#1a1163;--bd:#e3e3ee;--ok:#16a34a;--bad:#dc2626;color-scheme:light dark}
 @media(prefers-color-scheme:dark){:root{--bg:#0e0e1a;--cd:#1a1a2e;--tx:#f0f0f8;--mu:#9a9ab0;--bd:#2c2c44;--nv:#b3adff}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-#app{max-width:720px;margin:0 auto;padding:12px 14px 90px}h1{font-size:22px;margin:6px 0;color:var(--nv)}h2{font-size:16px;margin:16px 0 8px;color:var(--nv)}
-.c{background:var(--cd);border:1px solid var(--bd);border-radius:12px;padding:12px;margin:8px 0}.r{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.sp{justify-content:space-between}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+#app{max-width:720px;margin:0 auto;padding:12px 14px 90px}
+h1{font-size:22px;margin:6px 0;color:var(--nv);animation:fadeIn .25s ease-out}
+h2{font-size:16px;margin:16px 0 8px;color:var(--nv);animation:fadeIn .3s ease-out}
+
+.c{background:var(--cd);border:1px solid var(--bd);border-radius:12px;padding:12px;margin:8px 0;animation:slideUp .28s cubic-bezier(.16,1,.3,1) both;transition:transform .18s ease,box-shadow .18s ease,border-color .18s ease}
+.c:hover{transform:translateY(-2px);box-shadow:0 6px 18px rgba(0,0,0,.06);border-color:color-mix(in srgb,var(--pr) 40%,var(--bd))}
+.c:nth-child(2){animation-delay:.03s}.c:nth-child(3){animation-delay:.06s}.c:nth-child(4){animation-delay:.09s}.c:nth-child(5){animation-delay:.12s}
+
+.r{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.sp{justify-content:space-between}
 .mu{color:var(--mu);font-size:13px}.ok{color:var(--ok)}.bad{color:var(--bad)}
-button{background:var(--pr);color:#fff;border:0;border-radius:9px;padding:9px 14px;font:inherit;font-weight:600;cursor:pointer}button:disabled{opacity:.5}
-button.g{background:transparent;color:var(--nv);border:1px solid var(--bd)}button.s{padding:4px 9px;font-size:13px}
-input,select,textarea{width:100%;padding:9px;border:1px solid var(--bd);border-radius:8px;background:var(--cd);color:var(--tx);font:inherit}
+
+button{background:var(--pr);color:#fff;border:0;border-radius:9px;padding:9px 14px;font:inherit;font-weight:600;cursor:pointer;transition:transform .12s ease,opacity .15s ease,box-shadow .15s ease,background-color .15s ease}
+button:hover:not(:disabled){transform:translateY(-1px);box-shadow:0 4px 12px rgba(255,138,43,.3)}
+button:active:not(:disabled){transform:scale(.96)}
+button:disabled{opacity:.5;cursor:not-allowed}
+button.g{background:transparent;color:var(--nv);border:1px solid var(--bd)}
+button.g:hover:not(:disabled){background:color-mix(in srgb,var(--nv) 6%,transparent);box-shadow:none}
+button.s{padding:4px 9px;font-size:13px}
+
+input,select,textarea{width:100%;padding:9px;border:1px solid var(--bd);border-radius:8px;background:var(--cd);color:var(--tx);font:inherit;transition:border-color .15s ease,box-shadow .15s ease}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--pr);box-shadow:0 0 0 3px rgba(255,138,43,.18)}
 label{display:block;font-size:13px;color:var(--mu);margin:8px 0 3px}
+
 .tabs{position:sticky;top:0;background:var(--bg);display:flex;gap:6px;padding:8px 0;z-index:5;overflow-x:auto}
-.tabs button{background:var(--cd);color:var(--tx);border:1px solid var(--bd);white-space:nowrap}.tabs button.on{background:var(--nv);color:var(--bg)}
-.leg{display:flex;gap:8px;align-items:center;padding:4px 14px;border-left:3px dashed var(--pr);margin-left:18px}.leg select{width:auto}
-.tag{font-size:11px;background:var(--bd);border-radius:6px;padding:1px 6px;margin-left:4px}
-.mb{position:fixed;inset:0;background:#0008;display:flex;align-items:flex-end;justify-content:center;z-index:20}
-.mc{background:var(--cd);width:100%;max-width:560px;max-height:92vh;overflow:auto;border-radius:16px 16px 0 0;padding:16px}.mc .r{margin-top:12px}
-.bar{height:10px;background:var(--pr);border-radius:5px;min-width:2px}.pp{display:flex;gap:8px;align-items:center;margin:4px 0}.pp input[type=checkbox]{width:auto}
-table{width:100%;border-collapse:collapse}td,th{padding:6px 4px;text-align:right;border-bottom:1px solid var(--bd)}td:first-child,th:first-child{text-align:left}
-.ld{text-align:center;padding:40px;color:var(--mu)}
+.tabs button{background:var(--cd);color:var(--tx);border:1px solid var(--bd);white-space:nowrap}
+.tabs button.on{background:var(--nv);color:var(--bg);border-color:var(--nv);box-shadow:0 3px 10px rgba(26,17,99,.2)}
+
+.leg{display:flex;gap:8px;align-items:center;padding:4px 14px;border-left:3px dashed var(--pr);margin-left:18px;animation:fadeIn .3s ease}
+.leg select{width:auto}
+.tag{font-size:11px;background:var(--bd);border-radius:6px;padding:1px 6px;margin-left:4px;display:inline-block;transition:transform .15s ease}
+.tag:hover{transform:scale(1.06)}
+
+.mb{position:fixed;inset:0;background:rgba(0,0,0,.55);backdrop-filter:blur(3px);display:flex;align-items:flex-end;justify-content:center;z-index:20;animation:fadeIn .18s ease-out}
+.mc{background:var(--cd);width:100%;max-width:560px;max-height:92vh;overflow:auto;border-radius:16px 16px 0 0;padding:16px;animation:sheetUp .26s cubic-bezier(.16,1,.3,1)}
+@media(min-width:600px){.mb{align-items:center}.mc{border-radius:16px;animation:popIn .22s cubic-bezier(.16,1,.3,1)}}
+.mc .r{margin-top:12px}
+
+.bar{height:10px;background:linear-gradient(90deg,var(--pr),#ffb36b);border-radius:5px;min-width:2px;transform-origin:left;animation:growBar .55s cubic-bezier(.16,1,.3,1) both}
+.pp{display:flex;gap:8px;align-items:center;margin:4px 0;padding:3px 0;transition:opacity .15s ease}.pp input[type=checkbox]{width:auto}
+
+table{width:100%;border-collapse:collapse}
+td,th{padding:6px 4px;text-align:right;border-bottom:1px solid var(--bd);transition:background-color .15s ease}
+tbody tr:hover td{background:color-mix(in srgb,var(--pr) 5%,transparent)}
+td:first-child,th:first-child{text-align:left}
+
+.ld{text-align:center;padding:40px;color:var(--mu);animation:pulse 1.4s ease-in-out infinite}
+
+@keyframes fadeIn{from{opacity:0}to{opacity:1}}
+@keyframes slideUp{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
+@keyframes sheetUp{from{opacity:0;transform:translateY(36px)}to{opacity:1;transform:translateY(0)}}
+@keyframes popIn{from{opacity:0;transform:scale(.95) translateY(8px)}to{opacity:1;transform:scale(1) translateY(0)}}
+@keyframes growBar{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+@keyframes pulse{0%,100%{opacity:.45}50%{opacity:1}}
 `
