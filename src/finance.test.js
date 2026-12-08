@@ -35,6 +35,30 @@ test('optimal settlement beats greedy on independent zero-sum subgroups', () => 
   assert.equal(optimal.reduce((s, t) => s + t.a, 0), 1300)
 })
 
+test('payer included vs excluded offsets own share accurately', () => {
+  const members = [{ id: 'aman' }, { id: 'riya' }, { id: 'karan' }]
+  const exps = [
+    { amt: 3000, paidBy: 'aman', split: 'equal', people: ['aman', 'riya', 'karan'] },
+    { amt: 2000, paidBy: 'aman', split: 'equal', people: ['riya', 'karan'] },
+  ]
+  const b = balances(members, exps)
+  assert.equal(b.aman.paid - b.aman.cons, 4000)
+  assert.equal(b.riya.paid - b.riya.cons, -2000)
+  assert.equal(b.karan.paid - b.karan.cons, -2000)
+})
+
+test('circular debt chain A -> B -> C -> A resolves to zero transfers', () => {
+  const members = [{ id: 'A' }, { id: 'B' }, { id: 'C' }]
+  const exps = [
+    { amt: 500, paidBy: 'B', split: 'exact', exact: { A: 500 } },
+    { amt: 500, paidBy: 'C', split: 'exact', exact: { B: 500 } },
+    { amt: 500, paidBy: 'A', split: 'exact', exact: { C: 500 } },
+  ]
+  const { optimal, optimalCount } = settle(members, exps)
+  assert.equal(optimalCount, 0)
+  assert.deepEqual(optimal, [])
+})
+
 test('temporal eligibility enforces joined and left boundaries', () => {
   const m = { joined: '2026-12-04', left: '2026-12-06' }
   assert.equal(eligible(m, '2026-12-03'), false)

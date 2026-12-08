@@ -9,6 +9,7 @@ import {
   getDoc,
   getDocs,
   writeBatch,
+  Timestamp,
 } from 'firebase/firestore'
 import { db, auth, getUid, signInGoogle, logOut, onAuthStateChanged } from './firebase'
 import RouteMap from './RouteMap'
@@ -37,21 +38,32 @@ const store = (k, v) =>
 const D = (p) => doc(db, p)
 const C = (p) => collection(db, p)
 
-async function mkTrip(id, trip, members, stops, exps) {
+async function mkTrip(id, trip, members, stops, exps, ttl = null) {
   const B = 'trips/' + id, batch = writeBatch(db)
-  batch.set(D(B), trip)
-  members.forEach((m) => batch.set(D(`${B}/members/${m.id}`), m.d))
-  stops.forEach((x) => batch.set(D(`${B}/stops/${x.id}`), x.d))
-  exps.forEach((e) => batch.set(D(`${B}/expenses/${e.id}`), e.d))
+  const ex = ttl ? { expiresAt: ttl } : {}
+  batch.set(D(B), { ...trip, ...ex })
+  members.forEach((m) => {
+    batch.set(D(`${B}/members/${m.id}`), { ...m.d, ...ex })
+    if (m.d.uid) batch.set(D(`${B}/uids/${m.d.uid}`), { memberId: m.id, ...ex })
+  })
+  stops.forEach((x) => batch.set(D(`${B}/stops/${x.id}`), { ...x.d, ...ex }))
+  exps.forEach((e) => batch.set(D(`${B}/expenses/${e.id}`), { ...e.d, ...ex }))
   await batch.commit()
 }
 
-async function delTrip(id) {
+async function delTrip(id, adminUid) {
   const B = 'trips/' + id
-  for (const sub of ['members', 'stops', 'expenses']) {
+  for (const sub of ['expenses', 'stops']) {
     const snap = await getDocs(C(`${B}/${sub}`))
     await Promise.all(snap.docs.map((d) => deleteDoc(D(`${B}/${sub}/${d.id}`))))
   }
+  const mSnap = await getDocs(C(`${B}/members`))
+  const others = mSnap.docs.filter((d) => d.data().uid !== adminUid)
+  const self = mSnap.docs.filter((d) => d.data().uid === adminUid)
+  await Promise.all(others.map((d) => deleteDoc(D(`${B}/members/${d.id}`))))
+  await Promise.all(self.map((d) => deleteDoc(D(`${B}/members/${d.id}`))))
+  const uSnap = await getDocs(C(`${B}/uids`))
+  await Promise.all(uSnap.docs.map((d) => deleteDoc(D(`${B}/uids/${d.id}`))))
   await deleteDoc(D(B))
 }
 
@@ -308,7 +320,16 @@ export default function App() {
           const st = (name, ord) => ({ id: rid(), d: { name, ord, mode: 'car', arr: '', dep: '', stay: '', notes: '' } })
           await mkTrip(
             id,
-            { name: f.n, origin: f.o, dest: f.d, start: f.st, end: f.en, cur: (f.c || 'INR').toUpperCase(), closed: false },
+            {
+              name: f.n,
+              origin: f.o,
+              dest: f.d,
+              start: f.st,
+              end: f.en,
+              cur: (f.c || 'INR').toUpperCase(),
+              closed: false,
+              createdBy: uid,
+            },
             [{ id: uid, d: { name: f.u, uid, role: 'admin', joined: f.st, left: null } }],
             [st(f.o, 0), st(f.d, 1000)],
             []
@@ -346,14 +367,12 @@ export default function App() {
             if (f.cl) {
               const oldRef = D(`trips/${id}/members/${f.cl}`)
               const oldSnap = await getDoc(oldRef)
-              if (oldSnap.exists()) {
-                await setDoc(D(`trips/${id}/members/${uid}`), { ...oldSnap.data(), name: f.u, uid })
-                await deleteDoc(oldRef)
-              } else {
-                throw Error('Member ID not found')
-              }
+              if (!oldSnap.exists() || oldSnap.data().uid) throw Error('Invalid or already claimed member ID')
+              await updateDoc(oldRef, { uid })
+              await setDoc(D(`trips/${id}/uids/${uid}`), { memberId: f.cl })
             } else {
               await setDoc(D(`trips/${id}/members/${uid}`), { name: f.u, uid, role: 'member', joined: f.j, left: null })
+              await setDoc(D(`trips/${id}/uids/${uid}`), { memberId: uid })
             }
           }
           store('ts', [...(store('ts') || []).filter((x) => x.c !== id), { c: id, n: snap.data().name }])
@@ -385,6 +404,7 @@ export default function App() {
         d: { title, amt: a * 100, cat, date: '2026-12-0' + d, paidBy: p.id, split: 'equal', fixed: !!fixed, people: w.map((z) => z.id), exact: {} },
       })
       const all3 = [am, R, K]
+      const ttl = Timestamp.fromDate(new Date(Date.now() + 7 * 864e5))
       await mkTrip(
         id,
         {
@@ -395,7 +415,7 @@ export default function App() {
           end: '2026-12-06',
           cur: 'INR',
           closed: false,
-          expiresAt: new Date(Date.now() + 7 * 864e5).toISOString(),
+          createdBy: currentUid,
         },
         [am, R, K, N],
         st,
@@ -405,7 +425,8 @@ export default function App() {
           x('Ajmer cab', 3000, 'transport', 3, am, all3),
           x('Scooter rental', 1200, 'transport', 4, K, [am, R, K, N]),
           x('Pushkar lunch', 1000, 'food', 5, N, [am, R, K, N]),
-        ]
+        ],
+        ttl
       )
       store('ts', [...(store('ts') || []), { c: id, n: 'Rajasthan Trip (demo)' }])
       open(id)
@@ -479,7 +500,7 @@ export default function App() {
                     </select>
                     {legInfo && (
                       <span className="mu" style={{ fontSize: 12 }}>
-                        {legInfo.km} km · ~{Math.floor(legInfo.mins / 60)}h {legInfo.mins % 60}m
+                        {legInfo.km} km · ~{Math.floor(legInfo.mins / 60)}h {legInfo.mins % 60}m (drive est.)
                       </span>
                     )}
                     {!trip.closed && (
@@ -1009,7 +1030,7 @@ export default function App() {
                   style={{ color: 'var(--bad)', borderColor: 'var(--bad)' }}
                   onClick={async () => {
                     if (!window.confirm(`Permanently delete "${trip.name}" for everyone?`)) return
-                    await delTrip(code)
+                    await delTrip(code, uid)
                     store('ts', (store('ts') || []).filter((x) => x.c !== code))
                     setCode(null)
                   }}

@@ -4,51 +4,78 @@ service cloud.firestore {
     function signedIn() {
       return request.auth != null;
     }
-    function memberDoc(tripId) {
-      return get(/databases/$(database)/documents/trips/$(tripId)/members/$(request.auth.uid));
+    function uidMap(tripId) {
+      return get(/databases/$(database)/documents/trips/$(tripId)/uids/$(request.auth.uid));
     }
     function isMember(tripId) {
-      return signedIn() && exists(/databases/$(database)/documents/trips/$(tripId)/members/$(request.auth.uid));
+      return signedIn() && exists(/databases/$(database)/documents/trips/$(tripId)/uids/$(request.auth.uid));
+    }
+    function isMemberAfter(tripId) {
+      return signedIn() && existsAfter(/databases/$(database)/documents/trips/$(tripId)/uids/$(request.auth.uid));
+    }
+    function myMemberId(tripId) {
+      return uidMap(tripId).data.memberId;
     }
     function isAdmin(tripId) {
-      return isMember(tripId) && memberDoc(tripId).data.role == 'admin';
+      return isMember(tripId) &&
+        get(/databases/$(database)/documents/trips/$(tripId)/members/$(myMemberId(tripId))).data.role == 'admin';
     }
     function isOpen(tripId) {
       return get(/databases/$(database)/documents/trips/$(tripId)).data.closed == false;
     }
 
     match /trips/{tripId} {
-      // Prevent enumerating/listing all trips; direct lookup by 6-char code only
       allow list: if false;
       allow get: if signedIn();
-      allow create: if signedIn();
+      allow create: if signedIn() && request.resource.data.createdBy == request.auth.uid;
       allow update: if isAdmin(tripId) || (
         isMember(tripId) &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['paidTransfers'])
       );
       allow delete: if isAdmin(tripId);
 
+      // Maps auth.uid -> memberId so claiming an unclaimed profile never breaks expense IDs
+      match /uids/{uid} {
+        allow read: if signedIn();
+        allow create: if signedIn() && uid == request.auth.uid;
+        allow delete: if isAdmin(tripId);
+      }
+
       match /members/{memberId} {
         allow read: if signedIn();
-        allow create: if signedIn() && (memberId == request.auth.uid || isAdmin(tripId));
+        allow create: if signedIn() && (
+          // Trip creator bootstrapping initial members in batch
+          getAfter(/databases/$(database)/documents/trips/$(tripId)).data.createdBy == request.auth.uid ||
+          // Admin adding an unclaimed member
+          (isAdmin(tripId) && request.resource.data.uid == null && request.resource.data.role == 'member') ||
+          // New user joining themselves (strictly as 'member')
+          (memberId == request.auth.uid && request.resource.data.uid == request.auth.uid && request.resource.data.role == 'member')
+        );
         allow update: if isAdmin(tripId) || (
+          // Claiming an unclaimed member slot: can ONLY set uid to self
           signedIn() &&
           resource.data.uid == null &&
-          request.resource.data.uid == request.auth.uid
+          request.resource.data.uid == request.auth.uid &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['uid'])
         );
         allow delete: if isAdmin(tripId);
       }
 
       match /stops/{stopId} {
         allow read: if isMember(tripId);
-        allow write: if isMember(tripId) && isOpen(tripId);
+        allow create: if isMemberAfter(tripId) && getAfter(/databases/$(database)/documents/trips/$(tripId)).data.closed == false;
+        allow update: if isMember(tripId) && isOpen(tripId);
+        allow delete: if (isMember(tripId) && isOpen(tripId)) || isAdmin(tripId);
       }
 
       match /expenses/{expenseId} {
         allow read: if isMember(tripId);
-        allow create: if isMember(tripId) && isOpen(tripId);
-        allow update, delete: if isMember(tripId) && isOpen(tripId) && (
-          isAdmin(tripId) || resource.data.paidBy == request.auth.uid
+        allow create: if isMemberAfter(tripId) && getAfter(/databases/$(database)/documents/trips/$(tripId)).data.closed == false;
+        allow update: if isMember(tripId) && isOpen(tripId) && (
+          isAdmin(tripId) || resource.data.paidBy == myMemberId(tripId)
+        );
+        allow delete: if isAdmin(tripId) || (
+          isMember(tripId) && isOpen(tripId) && resource.data.paidBy == myMemberId(tripId)
         );
       }
     }
