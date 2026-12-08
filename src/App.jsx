@@ -12,6 +12,7 @@ import {
 } from 'firebase/firestore'
 import { db, auth, getUid, signInGoogle, logOut, onAuthStateChanged } from './firebase'
 import RouteMap from './RouteMap'
+import { eligible, splitOf, balances, settle } from './finance'
 
 const MODES = [
   ['car', '🚗 Car / Cab'],
@@ -35,48 +36,6 @@ const store = (k, v) =>
 
 const D = (p) => doc(db, p)
 const C = (p) => collection(db, p)
-
-const eligible = (m, d) => (!d || !m.joined || d >= m.joined) && (!m.left || !d || d <= m.left)
-
-function splitOf(e) {
-  if (e.split === 'exact') return e.exact || {}
-  const w = [...new Set(e.people || [])].sort()
-  if (!w.length) return {}
-  const b = Math.floor(e.amt / w.length), r = e.amt - b * w.length, o = {}
-  w.forEach((id, i) => (o[id] = b + (i < r ? 1 : 0)))
-  return o
-}
-
-function balances(members, exps) {
-  const b = {}
-  members.forEach((m) => (b[m.id] = { paid: 0, cons: 0 }))
-  exps.forEach((e) => {
-    if (b[e.paidBy]) b[e.paidBy].paid += e.amt
-    Object.entries(splitOf(e)).forEach(([id, v]) => {
-      if (b[id]) b[id].cons += v
-    })
-  })
-  return b
-}
-
-function settle(members, exps) {
-  const b = balances(members, exps), cr = [], db2 = [], out = []
-  members.forEach((m) => {
-    const n = b[m.id].paid - b[m.id].cons
-    if (n > 0) cr.push({ id: m.id, a: n })
-    else if (n < 0) db2.push({ id: m.id, a: -n })
-  })
-  cr.sort((x, y) => y.a - x.a)
-  db2.sort((x, y) => y.a - x.a)
-  let i = 0, j = 0
-  while (i < db2.length && j < cr.length) {
-    const a = Math.min(db2[i].a, cr[j].a)
-    out.push({ f: db2[i].id, t: cr[j].id, a })
-    if ((db2[i].a -= a) === 0) i++
-    if ((cr[j].a -= a) === 0) j++
-  }
-  return out
-}
 
 async function mkTrip(id, trip, members, stops, exps) {
   const B = 'trips/' + id, batch = writeBatch(db)
@@ -155,7 +114,7 @@ function F({ l, t = 'text', v, on, p, opts, ta }) {
   )
 }
 
-function Modal({ title, onSave, onClose, children }) {
+function Modal({ title, onSave, onClose, hideSave, children }) {
   const [err, setErr] = useState(''), [busy, setBusy] = useState(false)
   const go = async () => {
     setErr('')
@@ -185,11 +144,13 @@ function Modal({ title, onSave, onClose, children }) {
         )}
         <div className="r">
           <button className="g" onClick={onClose}>
-            Cancel
+            {hideSave ? 'Close' : 'Cancel'}
           </button>
-          <button disabled={busy} onClick={go}>
-            {busy ? 'Saving…' : 'Save'}
-          </button>
+          {!hideSave && (
+            <button disabled={busy} onClick={go}>
+              {busy ? 'Saving…' : 'Save'}
+            </button>
+          )}
         </div>
       </div>
     </div>
@@ -278,6 +239,8 @@ export default function App() {
   const [authErr, setAuthErr] = useState('')
   const [busy, setBusy] = useState(false)
   const [pendingJoin, setPendingJoin] = useState(null)
+  const [routeStats, setRouteStats] = useState(null)
+  const [paidTransfers, setPaidTransfers] = useState({})
 
   const uid = user?.uid || null
   const T = useTrip(code), { trip, members, stops, exps } = T
@@ -312,7 +275,7 @@ export default function App() {
     }
   }, [code, trip?.name])
 
-  const me = members.find((m) => m.uid === uid), admin = me?.role === 'admin'
+  const me = members.find((m) => m.id === uid || m.uid === uid), admin = me?.role === 'admin'
   const cur = trip?.cur || 'INR'
   const nm = (id) => members.find((m) => m.id === id)?.name || '?'
   const fmt = (p) => {
@@ -328,6 +291,7 @@ export default function App() {
   const open = (c) => {
     setCode(c)
     setTab('route')
+    setPaidTransfers({})
     const l = store('ts') || []
     if (!l.find((x) => x.c === c)) store('ts', [...l, { c, n: '' }])
   }
@@ -347,7 +311,7 @@ export default function App() {
           await mkTrip(
             id,
             { name: f.n, origin: f.o, dest: f.d, start: f.st, end: f.en, cur: (f.c || 'INR').toUpperCase(), closed: false },
-            [{ id: rid(), d: { name: f.u, uid, role: 'admin', joined: f.st, left: null } }],
+            [{ id: uid, d: { name: f.u, uid, role: 'admin', joined: f.st, left: null } }],
             [st(f.o, 0), st(f.d, 1000)],
             []
           )
@@ -379,10 +343,20 @@ export default function App() {
           if (!snap.exists()) throw Error('Trip not found')
           store('nm', f.u)
           const ms = await getDocs(C(`trips/${id}/members`))
-          const ex = ms.docs.find((d) => d.data().uid === uid)
+          const ex = ms.docs.find((d) => d.id === uid || d.data().uid === uid)
           if (!ex) {
-            if (f.cl) await updateDoc(D(`trips/${id}/members/${f.cl}`), { uid })
-            else await setDoc(D(`trips/${id}/members/${rid()}`), { name: f.u, uid, role: 'member', joined: f.j, left: null })
+            if (f.cl) {
+              const oldRef = D(`trips/${id}/members/${f.cl}`)
+              const oldSnap = await getDoc(oldRef)
+              if (oldSnap.exists()) {
+                await setDoc(D(`trips/${id}/members/${uid}`), { ...oldSnap.data(), name: f.u, uid })
+                await deleteDoc(oldRef)
+              } else {
+                throw Error('Member ID not found')
+              }
+            } else {
+              await setDoc(D(`trips/${id}/members/${uid}`), { name: f.u, uid, role: 'member', joined: f.j, left: null })
+            }
           }
           store('ts', [...(store('ts') || []).filter((x) => x.c !== id), { c: id, n: snap.data().name }])
           open(id)
@@ -404,7 +378,7 @@ export default function App() {
       const u = store('nm') || user?.displayName || 'Aman'
       const id = newCode()
       const mem = (name, joined, role = 'member', id2 = rid()) => ({ id: id2, d: { name, uid: null, role, joined, left: null } })
-      const am = { id: rid(), d: { name: u, uid: currentUid, role: 'admin', joined: '2026-12-01', left: null } }
+      const am = { id: currentUid, d: { name: u, uid: currentUid, role: 'admin', joined: '2026-12-01', left: null } }
       const R = mem('Riya', '2026-12-01'), K = mem('Karan', '2026-12-01'), N = mem('Neha', '2026-12-04')
       const P = ['Delhi', 'Jaipur', 'Ajmer', 'Pushkar', 'Udaipur'], md = ['train', 'car', 'car', 'bus', 'car']
       const st = P.map((n, i) => ({ id: rid(), d: { name: n, ord: i * 100, mode: md[i], arr: '', dep: '', stay: '', notes: '' } }))
@@ -415,7 +389,16 @@ export default function App() {
       const all3 = [am, R, K]
       await mkTrip(
         id,
-        { name: 'Rajasthan Trip (demo)', origin: 'Delhi', dest: 'Udaipur', start: '2026-12-01', end: '2026-12-06', cur: 'INR', closed: false },
+        {
+          name: 'Rajasthan Trip (demo)',
+          origin: 'Delhi',
+          dest: 'Udaipur',
+          start: '2026-12-01',
+          end: '2026-12-06',
+          cur: 'INR',
+          closed: false,
+          expiresAt: new Date(Date.now() + 7 * 864e5).toISOString(),
+        },
         [am, R, K, N],
         st,
         [
@@ -468,78 +451,101 @@ export default function App() {
     ])
   }
 
-  const Route = () => (
-    <div className="grid2">
-      <div>
-        <div className="r sp">
-          <h2>Itinerary ({stops.length} stops)</h2>
-          <button onClick={() => setModal(<StopM ord={(stops[stops.length - 1]?.ord || 0) + 100} />)}>＋ Add stop</button>
-        </div>
-        {stops.map((s, i) => {
-          const prev = stops[i - 1], next = stops[i + 1]
-          const mid = prev ? (prev.ord + s.ord) / 2 : (s.ord || 0) - 50
-          return (
-            <div key={s.id}>
-              {i > 0 && (
-                <div className="leg">
-                  <select value={s.mode || 'car'} onChange={(e) => updateDoc(D(col('stops/' + s.id)), { mode: e.target.value })}>
-                    {MODES.map(([k, x]) => (
-                      <option key={k} value={k}>
-                        {x}
-                      </option>
-                    ))}
-                  </select>
-                  <button className="g s" onClick={() => setModal(<StopM ord={mid} />)}>
-                    ＋ insert stop
-                  </button>
-                </div>
-              )}
-              <div className="c">
-                <div className="r sp">
-                  <div>
-                    <span className="pin">{i + 1}</span>
-                    <b>{s.name}</b>
-                    {i === 0 && <span className="tag">origin</span>}
-                    {i === stops.length - 1 && i > 0 && <span className="tag">destination</span>}
-                  </div>
-                  <div className="r">
-                    {i > 0 && (
-                      <button className="g s" onClick={() => swap(i, -1)}>
-                        ↑
-                      </button>
+  const Route = () => {
+    const transportSpend = exps.filter((e) => e.cat === 'transport').reduce((s, e) => s + e.amt, 0)
+    return (
+      <div className="grid2">
+        <div>
+          <div className="r sp">
+            <h2>Itinerary ({stops.length} stops)</h2>
+            {!trip.closed && <button onClick={() => setModal(<StopM ord={(stops[stops.length - 1]?.ord || 0) + 100} />)}>＋ Add stop</button>}
+          </div>
+          {stops.map((s, i) => {
+            const prev = stops[i - 1], next = stops[i + 1]
+            const mid = prev ? (prev.ord + s.ord) / 2 : (s.ord || 0) - 50
+            const legInfo = routeStats?.legs?.[i - 1]
+            return (
+              <div key={s.id}>
+                {i > 0 && (
+                  <div className="leg">
+                    <select
+                      disabled={trip.closed}
+                      value={s.mode || 'car'}
+                      onChange={(e) => updateDoc(D(col('stops/' + s.id)), { mode: e.target.value })}
+                    >
+                      {MODES.map(([k, x]) => (
+                        <option key={k} value={k}>
+                          {x}
+                        </option>
+                      ))}
+                    </select>
+                    {legInfo && (
+                      <span className="mu" style={{ fontSize: 12 }}>
+                        {legInfo.km} km · ~{Math.floor(legInfo.mins / 60)}h {legInfo.mins % 60}m
+                      </span>
                     )}
-                    {next && (
-                      <button className="g s" onClick={() => swap(i, 1)}>
-                        ↓
-                      </button>
-                    )}
-                    <button className="g s" onClick={() => setModal(<StopM x={s} />)}>
-                      Edit
-                    </button>
-                    {stops.length > 2 && (
-                      <button className="g s" onClick={() => deleteDoc(D(col('stops/' + s.id)))}>
-                        ✕
+                    {!trip.closed && (
+                      <button className="g s" onClick={() => setModal(<StopM ord={mid} />)}>
+                        ＋ insert stop
                       </button>
                     )}
                   </div>
+                )}
+                <div className="c">
+                  <div className="r sp">
+                    <div>
+                      <span className="pin">{i + 1}</span>
+                      <b>{s.name}</b>
+                      {i === 0 && <span className="tag">origin</span>}
+                      {i === stops.length - 1 && i > 0 && <span className="tag">destination</span>}
+                    </div>
+                    {!trip.closed && (
+                      <div className="r">
+                        {i > 0 && (
+                          <button className="g s" onClick={() => swap(i, -1)}>
+                            ↑
+                          </button>
+                        )}
+                        {next && (
+                          <button className="g s" onClick={() => swap(i, 1)}>
+                            ↓
+                          </button>
+                        )}
+                        <button className="g s" onClick={() => setModal(<StopM x={s} />)}>
+                          Edit
+                        </button>
+                        {stops.length > 2 && (
+                          <button className="g s" onClick={() => deleteDoc(D(col('stops/' + s.id)))}>
+                            ✕
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  <div className="mu">
+                    {[s.arr && 'Arr ' + s.arr.replace('T', ' '), s.dep && 'Dep ' + s.dep.replace('T', ' '), s.stay]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </div>
+                  {s.notes && <div style={{ marginTop: 4 }}>{s.notes}</div>}
                 </div>
-                <div className="mu">
-                  {[s.arr && 'Arr ' + s.arr.replace('T', ' '), s.dep && 'Dep ' + s.dep.replace('T', ' '), s.stay]
-                    .filter(Boolean)
-                    .join(' · ')}
-                </div>
-                {s.notes && <div style={{ marginTop: 4 }}>{s.notes}</div>}
               </div>
+            )
+          })}
+        </div>
+        <div>
+          <h2>Live Road Map & Transit</h2>
+          <RouteMap stops={stops} onStats={setRouteStats} />
+          {routeStats?.km > 0 && transportSpend > 0 && (
+            <div className="c r sp" style={{ marginTop: 10 }}>
+              <span className="mu">Average transport cost per km</span>
+              <b>{fmt(Math.round(transportSpend / routeStats.km))} / km</b>
             </div>
-          )
-        })}
+          )}
+        </div>
       </div>
-      <div>
-        <h2>Live Route Map</h2>
-        <RouteMap stops={stops} />
-      </div>
-    </div>
-  )
+    )
+  }
 
   /* ----- expenses ----- */
   const ExpM = ({ x }) => {
@@ -834,21 +840,21 @@ export default function App() {
           >
             Copy invite link
           </button>
-          <button onClick={() => setModal(<AddM />)}>＋ Add person</button>
+          {admin && <button onClick={() => setModal(<AddM />)}>＋ Add person</button>}
         </div>
       </div>
       {members.map((m) => (
         <div className="c r sp" key={m.id}>
           <div>
             <b>{m.name}</b> <span className="tag">{m.role}</span>
-            {m.uid === uid && <span className="tag">you</span>}
+            {(m.id === uid || m.uid === uid) && <span className="tag">you</span>}
             {!m.uid && <span className="tag">unclaimed · id:{m.id}</span>}
             <div className="mu">
               Joined {m.joined}
               {m.left ? ` · Left ${m.left}` : ' · Active'}
             </div>
           </div>
-          {admin && m.uid !== uid && (
+          {admin && m.id !== uid && m.uid !== uid && (
             <div className="r">
               <button
                 className="g s"
@@ -866,9 +872,72 @@ export default function App() {
     </>
   )
 
+  /* ----- why do I owe this? breakdown modal ----- */
+  const AuditModal = ({ member }) => {
+    const paidList = exps.filter((e) => e.paidBy === member.id)
+    const shareList = exps
+      .map((e) => ({ e, share: splitOf(e)[member.id] || 0 }))
+      .filter((x) => x.share > 0)
+    const totPaid = paidList.reduce((s, e) => s + e.amt, 0)
+    const totShare = shareList.reduce((s, x) => s + x.share, 0)
+    const net = totPaid - totShare
+
+    return (
+      <Modal title={`${member.name}'s Ledger Breakdown`} onClose={close} hideSave>
+        <div className="c r sp" style={{ marginTop: 10 }}>
+          <div>
+            <div className="mu">Total Paid</div>
+            <b className="ok">{fmt(totPaid)}</b>
+          </div>
+          <div>
+            <div className="mu">Total Consumed Share</div>
+            <b>{fmt(totShare)}</b>
+          </div>
+          <div>
+            <div className="mu">Net Balance</div>
+            <b className={net >= 0 ? 'ok' : 'bad'}>
+              {net >= 0 ? '+' : ''}
+              {fmt(net)}
+            </b>
+          </div>
+        </div>
+
+        <h2 style={{ marginTop: 14 }}>Expenses Paid ({paidList.length})</h2>
+        {paidList.length ? (
+          paidList.map((e) => (
+            <div key={e.id} className="r sp" style={{ padding: '6px 0', borderBottom: '1px solid var(--bd)' }}>
+              <span>
+                {e.title} <span className="mu">({e.date})</span>
+              </span>
+              <b className="ok">+{fmt(e.amt)}</b>
+            </div>
+          ))
+        ) : (
+          <div className="mu">Paid for no expenses.</div>
+        )}
+
+        <h2 style={{ marginTop: 14 }}>Your Share of Group Expenses ({shareList.length})</h2>
+        {shareList.length ? (
+          shareList.map(({ e, share }) => (
+            <div key={e.id} className="r sp" style={{ padding: '6px 0', borderBottom: '1px solid var(--bd)' }}>
+              <span>
+                {e.title} <span className="mu">(paid by {nm(e.paidBy)}, {e.date})</span>
+              </span>
+              <b className="bad">−{fmt(share)}</b>
+            </div>
+          ))
+        ) : (
+          <div className="mu">No consumed shares.</div>
+        )}
+      </Modal>
+    )
+  }
+
   /* ----- settle & insights ----- */
   const Settle = () => {
-    const b = balances(members, exps), pl = settle(members, exps), tot = exps.reduce((s, e) => s + e.amt, 0)
+    const b = balances(members, exps)
+    const { optimal: pl, greedyCount, optimalCount } = settle(members, exps)
+    const tot = exps.reduce((s, e) => s + e.amt, 0)
     const grp = (f) => {
       const o = {}
       exps.forEach((e) => {
@@ -976,14 +1045,16 @@ export default function App() {
           </div>
         </div>
 
-        <h2>{trip.closed ? 'Final' : 'Live'} Paid vs. Share</h2>
+        <h2>{trip.closed ? 'Final' : 'Live'} Paid vs. Share (Click any person to audit)</h2>
         <div className="grid2">
           {members.map((m) => {
             const x = b[m.id] || { paid: 0, cons: 0 }, n = x.paid - x.cons
             return (
-              <div className="c" key={m.id}>
+              <div className="c" key={m.id} style={{ cursor: 'pointer' }} onClick={() => setModal(<AuditModal member={m} />)}>
                 <div className="r sp">
-                  <b>{m.name}</b>
+                  <span>
+                    <b>{m.name}</b> <span className="mu" style={{ fontSize: 11 }}>Why? →</span>
+                  </span>
                   <b className={n >= 0 ? 'ok' : 'bad'}>
                     {n >= 0 ? '+' : ''}
                     {fmt(n)}
@@ -1008,16 +1079,53 @@ export default function App() {
           })}
         </div>
 
-        <h2>Settlement plan ({pl.length} minimized transfers)</h2>
+        <div className="r sp">
+          <h2>Optimal Settlement Plan ({optimalCount} transfers)</h2>
+          {greedyCount > optimalCount && (
+            <span className="tag ok">Bitmask DP saved {greedyCount - optimalCount} extra transfer(s) vs greedy ({greedyCount})</span>
+          )}
+        </div>
         {pl.length ? (
-          pl.map((p, i) => (
-            <div className="c r sp" key={i}>
-              <span>
-                <b>{nm(p.f)}</b> pays <b>{nm(p.t)}</b>
-              </span>
-              <b style={{ color: 'var(--pr)' }}>{fmt(p.a)}</b>
-            </div>
-          ))
+          pl.map((p, i) => {
+            const key = `${p.f}_${p.t}`
+            const done = !!paidTransfers[key]
+            const upiUrl = `upi://pay?pn=${encodeURIComponent(nm(p.t))}&am=${(p.a / 100).toFixed(2)}&cu=${cur}&tn=${encodeURIComponent(trip.name + ' TripSplit')}`
+            return (
+              <div className="c r sp" key={i} style={{ opacity: done ? 0.55 : 1 }}>
+                <span>
+                  <b style={{ textDecoration: done ? 'line-through' : 'none' }}>
+                    {nm(p.f)} pays {nm(p.t)}
+                  </b>{' '}
+                  {done && <span className="tag ok">PAID</span>}
+                </span>
+                <div className="r">
+                  <b style={{ color: 'var(--pr)' }}>{fmt(p.a)}</b>
+                  {cur === 'INR' && !done && (
+                    <a
+                      href={upiUrl}
+                      style={{
+                        textDecoration: 'none',
+                        padding: '4px 10px',
+                        borderRadius: 8,
+                        background: 'color-mix(in srgb, var(--pr) 16%, transparent)',
+                        color: 'var(--pr)',
+                        fontSize: 12,
+                        fontWeight: 600,
+                      }}
+                    >
+                      Pay via UPI
+                    </a>
+                  )}
+                  <button
+                    className="g s"
+                    onClick={() => setPaidTransfers((prev) => ({ ...prev, [key]: !prev[key] }))}
+                  >
+                    {done ? 'Undo' : 'Mark paid'}
+                  </button>
+                </div>
+              </div>
+            )
+          })
         ) : (
           <div className="c mu">All settled — nothing to pay.</div>
         )}
@@ -1035,7 +1143,7 @@ export default function App() {
         <div className="pill">✨ Collaborative Group Trip Planner</div>
         <h1>Plan multi-stop trips together. Settle in one tap.</h1>
         <p className="mu" style={{ maxWidth: 480, margin: '0 auto 20px', fontSize: 15 }}>
-          Build shared routes with live maps, split costs fairly when friends join late or leave early, and simplify final settlements automatically.
+          Build shared routes with live road maps, split costs fairly when friends join late or leave early, and compute provably optimal settlements automatically.
         </p>
         <div className="c" style={{ maxWidth: 460, margin: '0 auto', padding: 18 }}>
           <div className="r" style={{ justifyContent: 'center' }}>
@@ -1226,6 +1334,10 @@ h2{font-size:16px;margin:18px 0 8px;color:var(--tx)}
 .fill{height:100%;border-radius:99px;transition:width .4s ease}
 .okbg{background:#2dd4bf}.shbg{background:#818cf8}
 
+.av{display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;color:#fff;font-size:11px;font-weight:700;vertical-align:middle}
+.av.sm{width:16px;height:16px;font-size:10px}
+.chip{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:99px;background:color-mix(in srgb,var(--tx) 6%,transparent);border:1px solid var(--bd);font-size:12px}
+
 button{background:var(--pr);color:#fff;border:0;border-radius:9px;padding:9px 14px;font:inherit;font-weight:600;cursor:pointer;transition:transform .12s ease,opacity .15s ease}
 button:hover:not(:disabled){opacity:.92;transform:translateY(-1px)}
 button:active:not(:disabled){transform:scale(.97)}
@@ -1252,6 +1364,7 @@ label{display:block;font-size:13px;color:var(--mu);margin:8px 0 3px}
 .mc .r{margin-top:12px}
 .pp{display:flex;gap:8px;align-items:center;margin:4px 0}.pp input[type=checkbox]{width:auto}
 .ld{text-align:center;padding:60px;color:var(--mu)}
+@media(prefers-color-scheme:dark){.leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) brightness(.92) contrast(.9)}}
 @keyframes fadeIn{from{opacity:0}to{opacity:1}}
 @keyframes slideUp{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
 `

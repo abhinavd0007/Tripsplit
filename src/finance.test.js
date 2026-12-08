@@ -1,0 +1,43 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { splitOf, balances, settle, eligible } from './finance.js'
+
+test('splitOf distributes indivisible remainders deterministically', () => {
+  const res = splitOf({ amt: 10000, split: 'equal', people: ['c', 'a', 'b'] })
+  assert.deepEqual(res, { a: 3334, b: 3333, c: 3333 })
+  assert.equal(Object.values(res).reduce((s, v) => s + v, 0), 10000)
+})
+
+test('net balances across all members always sum to zero', () => {
+  const members = [{ id: 'a' }, { id: 'b' }, { id: 'c' }, { id: 'd' }]
+  const exps = [
+    { amt: 10001, paidBy: 'a', split: 'equal', people: ['a', 'b', 'c'] },
+    { amt: 5500, paidBy: 'b', split: 'exact', exact: { c: 3000, d: 2500 } },
+  ]
+  const b = balances(members, exps)
+  const totalNet = members.reduce((s, m) => s + (b[m.id].paid - b[m.id].cons), 0)
+  assert.equal(totalNet, 0)
+})
+
+test('optimal settlement beats greedy on independent zero-sum subgroups', () => {
+  // Subgroup 1: A owes B 1000; Subgroup 2: C owes D 600, E owes D 400
+  // Greedy pairs largest debtor A (-1000) with D (+1000), creating 4 transfers instead of 3!
+  const members = ['A', 'B', 'C', 'D', 'E'].map((id) => ({ id }))
+  const exps = [
+    { amt: 1000, paidBy: 'B', split: 'exact', exact: { A: 1000 } },
+    { amt: 600, paidBy: 'D', split: 'exact', exact: { C: 600 } },
+    { amt: 400, paidBy: 'D', split: 'exact', exact: { E: 400 } },
+  ]
+  const { optimal, greedyCount, optimalCount } = settle(members, exps)
+  assert.equal(greedyCount, 4)
+  assert.equal(optimalCount, 3)
+  assert.equal(optimal.reduce((s, t) => s + t.a, 0), 2000)
+})
+
+test('temporal eligibility enforces joined and left boundaries', () => {
+  const m = { joined: '2026-12-04', left: '2026-12-06' }
+  assert.equal(eligible(m, '2026-12-03'), false)
+  assert.equal(eligible(m, '2026-12-04'), true)
+  assert.equal(eligible(m, '2026-12-06'), true)
+  assert.equal(eligible(m, '2026-12-07'), false)
+})

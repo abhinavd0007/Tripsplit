@@ -1,0 +1,47 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+    function memberDoc(tripId) {
+      return get(/databases/$(database)/documents/trips/$(tripId)/members/$(request.auth.uid));
+    }
+    function isMember(tripId) {
+      return signedIn() && exists(/databases/$(database)/documents/trips/$(tripId)/members/$(request.auth.uid));
+    }
+    function isAdmin(tripId) {
+      return isMember(tripId) && memberDoc(tripId).data.role == 'admin';
+    }
+    function isOpen(tripId) {
+      return get(/databases/$(database)/documents/trips/$(tripId)).data.closed == false;
+    }
+
+    match /trips/{tripId} {
+      // Prevent enumerating/listing all trips; direct lookup by 6-char code only
+      allow list: if false;
+      allow get: if signedIn();
+      allow create: if signedIn();
+      allow update, delete: if isAdmin(tripId);
+
+      match /members/{memberId} {
+        allow read: if signedIn();
+        // Users can join themselves (memberId == uid) or claim an unclaimed member slot; admins manage anyone
+        allow create: if signedIn() && (memberId == request.auth.uid || isAdmin(tripId));
+        allow update: if isAdmin(tripId) || (signedIn() && resource.data.uid == null && request.resource.data.uid == request.auth.uid);
+        allow delete: if isAdmin(tripId);
+      }
+
+      match /stops/{stopId} {
+        allow read: if isMember(tripId);
+        allow write: if isMember(tripId) && isOpen(tripId);
+      }
+
+      match /expenses/{expenseId} {
+        allow read: if isMember(tripId);
+        allow create: if isMember(tripId) && isOpen(tripId);
+        allow update, delete: if isMember(tripId) && isOpen(tripId) && (isAdmin(tripId) || resource.data.paidBy == request.auth.uid);
+      }
+    }
+  }
+}
