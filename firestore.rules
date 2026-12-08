@@ -4,20 +4,23 @@ service cloud.firestore {
     function signedIn() {
       return request.auth != null;
     }
+    function hasUidMap(tripId) {
+      return exists(/databases/$(database)/documents/trips/$(tripId)/uids/$(request.auth.uid));
+    }
     function uidMap(tripId) {
       return get(/databases/$(database)/documents/trips/$(tripId)/uids/$(request.auth.uid));
     }
     function isMember(tripId) {
-      return signedIn() && exists(/databases/$(database)/documents/trips/$(tripId)/uids/$(request.auth.uid));
-    }
-    function isMemberAfter(tripId) {
-      return signedIn() && existsAfter(/databases/$(database)/documents/trips/$(tripId)/uids/$(request.auth.uid));
+      return signedIn() && (
+        hasUidMap(tripId) ||
+        exists(/databases/$(database)/documents/trips/$(tripId)/members/$(request.auth.uid))
+      );
     }
     function myMemberId(tripId) {
-      return uidMap(tripId).data.memberId;
+      return hasUidMap(tripId) ? uidMap(tripId).data.memberId : request.auth.uid;
     }
     function isAdmin(tripId) {
-      return isMember(tripId) &&
+      return signedIn() &&
         get(/databases/$(database)/documents/trips/$(tripId)/members/$(myMemberId(tripId))).data.role == 'admin';
     }
     function isOpen(tripId) {
@@ -34,8 +37,6 @@ service cloud.firestore {
       );
       allow delete: if isAdmin(tripId);
 
-      // auth.uid -> memberId. The target member doc must already belong to the caller,
-      // so nobody can map themselves onto the admin's member id.
       match /uids/{uid} {
         allow read: if signedIn();
         allow create: if signedIn() && uid == request.auth.uid &&
@@ -46,21 +47,16 @@ service cloud.firestore {
       match /members/{memberId} {
         allow read: if signedIn();
         allow create: if signedIn() && (
-          // trip creator bootstrapping initial members in the creation batch
-          getAfter(/databases/$(database)/documents/trips/$(tripId)).data.createdBy == request.auth.uid ||
-          // admin adding an unclaimed member
+          get(/databases/$(database)/documents/trips/$(tripId)).data.createdBy == request.auth.uid ||
           (isAdmin(tripId) && request.resource.data.uid == null && request.resource.data.role == 'member') ||
-          // new user joining themselves, strictly as 'member'
           (memberId == request.auth.uid && request.resource.data.uid == request.auth.uid && request.resource.data.role == 'member')
         );
         allow update: if isAdmin(tripId) || (
-          // claiming an unclaimed profile: may only set uid (and optionally upi)
           signedIn() &&
           resource.data.uid == null &&
           request.resource.data.uid == request.auth.uid &&
           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['uid', 'upi'])
         ) || (
-          // a member editing their own UPI id
           isMember(tripId) &&
           resource.data.uid == request.auth.uid &&
           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['upi'])
@@ -70,15 +66,15 @@ service cloud.firestore {
 
       match /stops/{stopId} {
         allow read: if isMember(tripId);
-        allow create: if isMemberAfter(tripId) && getAfter(/databases/$(database)/documents/trips/$(tripId)).data.closed == false;
+        allow create: if isMember(tripId) && isOpen(tripId);
         allow update: if isMember(tripId) && isOpen(tripId);
         allow delete: if (isMember(tripId) && isOpen(tripId)) || isAdmin(tripId);
       }
 
       match /expenses/{expenseId} {
         allow read: if isMember(tripId);
-        allow create: if isMemberAfter(tripId) &&
-          getAfter(/databases/$(database)/documents/trips/$(tripId)).data.closed == false &&
+        allow create: if isMember(tripId) &&
+          isOpen(tripId) &&
           request.resource.data.amt is int &&
           request.resource.data.amt > 0;
         allow update: if isMember(tripId) && isOpen(tripId) &&

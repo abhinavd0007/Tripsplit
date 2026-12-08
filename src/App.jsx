@@ -39,16 +39,23 @@ const D = (p) => doc(db, p)
 const C = (p) => collection(db, p)
 
 async function mkTrip(id, trip, members, stops, exps, ttl = null) {
-  const B = 'trips/' + id, batch = writeBatch(db)
+  const B = 'trips/' + id
   const ex = ttl ? { expiresAt: ttl } : {}
-  batch.set(D(B), { ...trip, ...ex })
+
+  const b1 = writeBatch(db)
+  b1.set(D(B), { ...trip, ...ex })
   members.forEach((m) => {
-    batch.set(D(`${B}/members/${m.id}`), { ...m.d, ...ex })
-    if (m.d.uid) batch.set(D(`${B}/uids/${m.d.uid}`), { memberId: m.id, ...ex })
+    b1.set(D(`${B}/members/${m.id}`), { ...m.d, ...ex })
+    if (m.d.uid) b1.set(D(`${B}/uids/${m.d.uid}`), { memberId: m.id, ...ex })
   })
-  stops.forEach((x) => batch.set(D(`${B}/stops/${x.id}`), { ...x.d, ...ex }))
-  exps.forEach((e) => batch.set(D(`${B}/expenses/${e.id}`), { ...e.d, ...ex }))
-  await batch.commit()
+  await b1.commit()
+
+  if (stops.length || exps.length) {
+    const b2 = writeBatch(db)
+    stops.forEach((x) => b2.set(D(`${B}/stops/${x.id}`), { ...x.d, ...ex }))
+    exps.forEach((e) => b2.set(D(`${B}/expenses/${e.id}`), { ...e.d, ...ex }))
+    await b2.commit()
+  }
 }
 
 async function delTrip(id, adminUid) {
