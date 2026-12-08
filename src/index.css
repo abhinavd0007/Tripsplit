@@ -101,7 +101,10 @@ p { margin: 4px 0 }
   background: color-mix(in srgb, var(--pr) 15%, transparent);
   color: var(--pt);
 }
-.herocard { max-width: 460px; margin: 0 auto; padding: 18px }
+/* Doubled selector on purpose: .c further down sets `margin: 8px 0`, which
+   at equal specificity would win on source order and zero out the auto
+   side-margins that centre this card. */
+.c.herocard { max-width: 460px; margin: 0 auto; padding: 18px }
 .herocard .r { justify-content: center }
 .grow { flex: 1 }
 .demoRow { margin-top: 14px; text-align: center }
