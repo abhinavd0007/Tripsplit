@@ -22,13 +22,20 @@ service cloud.firestore {
       allow list: if false;
       allow get: if signedIn();
       allow create: if signedIn();
-      allow update, delete: if isAdmin(tripId);
+      allow update: if isAdmin(tripId) || (
+        isMember(tripId) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['paidTransfers'])
+      );
+      allow delete: if isAdmin(tripId);
 
       match /members/{memberId} {
         allow read: if signedIn();
-        // Users can join themselves (memberId == uid) or claim an unclaimed member slot; admins manage anyone
         allow create: if signedIn() && (memberId == request.auth.uid || isAdmin(tripId));
-        allow update: if isAdmin(tripId) || (signedIn() && resource.data.uid == null && request.resource.data.uid == request.auth.uid);
+        allow update: if isAdmin(tripId) || (
+          signedIn() &&
+          resource.data.uid == null &&
+          request.resource.data.uid == request.auth.uid
+        );
         allow delete: if isAdmin(tripId);
       }
 
@@ -40,7 +47,9 @@ service cloud.firestore {
       match /expenses/{expenseId} {
         allow read: if isMember(tripId);
         allow create: if isMember(tripId) && isOpen(tripId);
-        allow update, delete: if isMember(tripId) && isOpen(tripId) && (isAdmin(tripId) || resource.data.paidBy == request.auth.uid);
+        allow update, delete: if isMember(tripId) && isOpen(tripId) && (
+          isAdmin(tripId) || resource.data.paidBy == request.auth.uid
+        );
       }
     }
   }

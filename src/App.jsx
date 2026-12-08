@@ -240,7 +240,6 @@ export default function App() {
   const [busy, setBusy] = useState(false)
   const [pendingJoin, setPendingJoin] = useState(null)
   const [routeStats, setRouteStats] = useState(null)
-  const [paidTransfers, setPaidTransfers] = useState({})
 
   const uid = user?.uid || null
   const T = useTrip(code), { trip, members, stops, exps } = T
@@ -291,7 +290,6 @@ export default function App() {
   const open = (c) => {
     setCode(c)
     setTab('route')
-    setPaidTransfers({})
     const l = store('ts') || []
     if (!l.find((x) => x.c === c)) store('ts', [...l, { c, n: '' }])
   }
@@ -937,6 +935,7 @@ export default function App() {
   const Settle = () => {
     const b = balances(members, exps)
     const { optimal: pl, greedyCount, optimalCount } = settle(members, exps)
+    const paidTransfers = trip.paidTransfers || {}
     const tot = exps.reduce((s, e) => s + e.amt, 0)
     const grp = (f) => {
       const o = {}
@@ -1118,7 +1117,11 @@ export default function App() {
                   )}
                   <button
                     className="g s"
-                    onClick={() => setPaidTransfers((prev) => ({ ...prev, [key]: !prev[key] }))}
+                    onClick={() =>
+                      updateDoc(D('trips/' + code), {
+                        [`paidTransfers.${key}`]: !done,
+                      })
+                    }
                   >
                     {done ? 'Undo' : 'Mark paid'}
                   </button>

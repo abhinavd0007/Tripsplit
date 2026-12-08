@@ -20,18 +20,19 @@ test('net balances across all members always sum to zero', () => {
 })
 
 test('optimal settlement beats greedy on independent zero-sum subgroups', () => {
-  // Subgroup 1: A owes B 1000; Subgroup 2: C owes D 600, E owes D 400
-  // Greedy pairs largest debtor A (-1000) with D (+1000), creating 4 transfers instead of 3!
+  // Subgroup 1: A (-600), B (+600) -> 1 transfer
+  // Subgroup 2: C (-400), D (-300), E (+700) -> 2 transfers
+  // Greedy pairs E (+700) with A (-600) first, causing 4 transfers instead of 3!
   const members = ['A', 'B', 'C', 'D', 'E'].map((id) => ({ id }))
   const exps = [
-    { amt: 1000, paidBy: 'B', split: 'exact', exact: { A: 1000 } },
-    { amt: 600, paidBy: 'D', split: 'exact', exact: { C: 600 } },
-    { amt: 400, paidBy: 'D', split: 'exact', exact: { E: 400 } },
+    { amt: 600, paidBy: 'B', split: 'exact', exact: { A: 600 } },
+    { amt: 400, paidBy: 'E', split: 'exact', exact: { C: 400 } },
+    { amt: 300, paidBy: 'E', split: 'exact', exact: { D: 300 } },
   ]
   const { optimal, greedyCount, optimalCount } = settle(members, exps)
   assert.equal(greedyCount, 4)
   assert.equal(optimalCount, 3)
-  assert.equal(optimal.reduce((s, t) => s + t.a, 0), 2000)
+  assert.equal(optimal.reduce((s, t) => s + t.a, 0), 1300)
 })
 
 test('temporal eligibility enforces joined and left boundaries', () => {

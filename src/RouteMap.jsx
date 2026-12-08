@@ -32,14 +32,57 @@ async function coords(name) {
   return null
 }
 
-export default function RouteMap({ stops }) {
+function haversineKm([lat1, lon1], [lat2, lon2]) {
+  const R = 6371, dLat = ((lat2 - lat1) * Math.PI) / 180, dLon = ((lon2 - lon1) * Math.PI) / 180
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) * Math.sin(dLon / 2) ** 2
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
+}
+
+export default function RouteMap({ stops, onStats }) {
   const el = useRef(null), mapRef = useRef(null), layerRef = useRef(null)
   const [pts, setPts] = useState([])
+  const [roadLine, setRoadLine] = useState([])
+  const [summary, setSummary] = useState(null)
 
   useEffect(() => {
     let live = true
-    Promise.all((stops || []).map((s) => coords(s.name))).then((res) => {
-      if (live) setPts(res.map((p, i) => p && ({ p, name: stops[i].name, i: i + 1 })).filter(Boolean))
+    Promise.all((stops || []).map((s) => coords(s.name))).then(async (res) => {
+      if (!live) return
+      const valid = res.map((p, i) => p && ({ p, name: stops[i].name, i: i + 1 })).filter(Boolean)
+      setPts(valid)
+      if (valid.length < 2) {
+        setRoadLine([])
+        setSummary(null)
+        onStats?.(null)
+        return
+      }
+      try {
+        const q = valid.map((x) => `${x.p[1]},${x.p[0]}`).join(';')
+        const r = await fetch(`https://router.project-osrm.org/route/v1/driving/${q}?overview=full&geometries=geojson`)
+        const d = await r.json()
+        if (live && d.routes?.[0]) {
+          const rt = d.routes[0]
+          const km = Math.round(rt.distance / 1000)
+          const mins = Math.round(rt.duration / 60)
+          const legs = (rt.legs || []).map((l) => ({ km: Math.round(l.distance / 1000), mins: Math.round(l.duration / 60) }))
+          setRoadLine(rt.geometry.coordinates.map(([lon, lat]) => [lat, lon]))
+          setSummary({ km, mins })
+          onStats?.({ km, mins, legs })
+          return
+        }
+      } catch {}
+      let km = 0
+      const legs = []
+      for (let i = 1; i < valid.length; i++) {
+        const d = Math.round(haversineKm(valid[i - 1].p, valid[i].p))
+        km += d
+        legs.push({ km: d, mins: Math.round((d / 55) * 60) })
+      }
+      if (live) {
+        setRoadLine(valid.map((x) => x.p))
+        setSummary({ km, mins: Math.round((km / 55) * 60) })
+        onStats?.({ km, mins: Math.round((km / 55) * 60), legs })
+      }
     })
     return () => { live = false }
   }, [stops])
@@ -61,9 +104,8 @@ export default function RouteMap({ stops }) {
     if (!g || !m) return
     g.clearLayers()
     if (!pts.length) return
-    const latlngs = pts.map((x) => x.p)
-    if (latlngs.length > 1) {
-      L.polyline(latlngs, { color: '#ff7a59', weight: 3, dashArray: '6 6' }).addTo(g)
+    if (roadLine.length > 1) {
+      L.polyline(roadLine, { color: '#ff7a59', weight: 4, opacity: 0.9 }).addTo(g)
     }
     pts.forEach((x) => {
       const icon = L.divIcon({
@@ -73,13 +115,20 @@ export default function RouteMap({ stops }) {
       })
       L.marker(x.p, { icon }).bindPopup(`<b>${x.i}. ${x.name}</b>`).addTo(g)
     })
-    m.fitBounds(latlngs, { padding: [36, 36], maxZoom: 11 })
-  }, [pts])
+    m.fitBounds(pts.map((x) => x.p), { padding: [36, 36], maxZoom: 11 })
+  }, [pts, roadLine])
 
   return (
     <div style={{ borderRadius: 14, overflow: 'hidden', border: '1px solid var(--bd)', background: 'var(--cd)' }}>
-      <div ref={el} style={{ height: 280, width: '100%' }} />
-      {!pts.length && <div className="mu" style={{ padding: 10, textAlign: 'center' }}>Add stops with city names to plot the live route map.</div>}
+      <div ref={el} style={{ height: 300, width: '100%' }} />
+      {summary ? (
+        <div className="r sp mu" style={{ padding: '8px 12px', borderTop: '1px solid var(--bd)' }}>
+          <span>🛣️ Total road distance: <b>{summary.km.toLocaleString()} km</b></span>
+          <span>⏱️ Est. drive time: <b>{Math.floor(summary.mins / 60)}h {summary.mins % 60}m</b></span>
+        </div>
+      ) : (
+        <div className="mu" style={{ padding: 10, textAlign: 'center' }}>Add stops with city names to plot the live route map.</div>
+      )}
     </div>
   )
 }
