@@ -1,71 +1,81 @@
 import { useEffect, useState } from 'react'
-import { db, getUid } from './firebase'
-import { doc, collection, onSnapshot, setDoc, updateDoc, deleteDoc, getDoc, getDocs, writeBatch } from 'firebase/firestore'
+import {
+  doc,
+  collection,
+  onSnapshot,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+  getDoc,
+  getDocs,
+  writeBatch,
+} from 'firebase/firestore'
+import { db, auth, getUid, signInGoogle, logOut, onAuthStateChanged } from './firebase'
+import RouteMap from './RouteMap'
 
-const MODES = { car: '🚗 Car/Cab', bus: '🚌 Bus', train: '🚆 Train', flight: '✈️ Flight', bike: '🏍️ Bike', walk: '🚶 Walk' }
+const MODES = [
+  ['car', '🚗 Car / Cab'],
+  ['bus', '🚌 Bus'],
+  ['train', '🚆 Train'],
+  ['flight', '✈️ Flight'],
+  ['bike', '🏍️ Bike'],
+  ['walk', '🚶 Walk'],
+]
 const CATS = ['stay', 'food', 'transport', 'activities', 'shopping', 'other']
-const today = () => new Date().toISOString().slice(0, 10)
-const rid = () => Math.random().toString(36).slice(2, 10)
-const newCode = () => Array.from({ length: 6 }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[(Math.random() * 32) | 0]).join('')
-const store = (k, v) => { try { if (v === undefined) return JSON.parse(localStorage.getItem(k) || 'null'); localStorage.setItem(k, JSON.stringify(v)) } catch { return null } }
-const D = (p) => doc(db, p), C = (p) => collection(db, p)
+const COL_PALETTE = ['#ff7a59', '#2dd4bf', '#f59e0b', '#818cf8', '#f472b6', '#94a3b8']
 
-/* ---------- deterministic money logic (integer minor units, no LLM) ---------- */
-const eligible = (m, d) => d >= m.joined && (!m.left || d <= m.left)
-function shares(e) {
+const rid = () => Math.random().toString(36).slice(2, 10)
+const newCode = () =>
+  Array.from({ length: 6 }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[Math.floor(Math.random() * 32)]).join('')
+const today = () => new Date().toISOString().slice(0, 10)
+const store = (k, v) =>
+  v === undefined
+    ? JSON.parse(localStorage.getItem(k) || 'null')
+    : localStorage.setItem(k, JSON.stringify(v))
+
+const D = (p) => doc(db, p)
+const C = (p) => collection(db, p)
+
+const eligible = (m, d) => (!d || !m.joined || d >= m.joined) && (!m.left || !d || d <= m.left)
+
+function splitOf(e) {
   if (e.split === 'exact') return e.exact || {}
-  const ids = [...e.people].sort(), n = ids.length, b = Math.floor(e.amt / n), r = e.amt - b * n, o = {}
-  ids.forEach((id, i) => (o[id] = b + (i < r ? 1 : 0))) // leftover units go to first people: sum is exact
+  const w = [...new Set(e.people || [])].sort()
+  if (!w.length) return {}
+  const b = Math.floor(e.amt / w.length), r = e.amt - b * w.length, o = {}
+  w.forEach((id, i) => (o[id] = b + (i < r ? 1 : 0)))
   return o
 }
+
 function balances(members, exps) {
   const b = {}
   members.forEach((m) => (b[m.id] = { paid: 0, cons: 0 }))
   exps.forEach((e) => {
     if (b[e.paidBy]) b[e.paidBy].paid += e.amt
-    const s = shares(e)
-    for (const k in s) if (b[k]) b[k].cons += s[k]
+    Object.entries(splitOf(e)).forEach(([id, v]) => {
+      if (b[id]) b[id].cons += v
+    })
   })
-  return b // net = paid - cons; a payer's own share cancels out
-}
-function settle(members, exps) {
-  const b = balances(members, exps), cr = [], dr = [], out = []
-  for (const id in b) { const n = b[id].paid - b[id].cons; if (n > 0) cr.push([id, n]); else if (n < 0) dr.push([id, -n]) }
-  while (cr.length && dr.length) {
-    cr.sort((x, y) => y[1] - x[1]); dr.sort((x, y) => y[1] - x[1])
-    const a = Math.min(cr[0][1], dr[0][1])
-    out.push({ f: dr[0][0], t: cr[0][0], a }); cr[0][1] -= a; dr[0][1] -= a
-    if (!cr[0][1]) cr.shift(); if (!dr[0][1]) dr.shift()
-  }
-  return out
+  return b
 }
 
-/* ---------- data ---------- */
-function useTrip(code) {
-  const [s, setS] = useState({ trip: null, members: [], stops: [], exps: [], err: '', ready: false })
-  useEffect(() => {
-    if (!code) return
-    setS({ trip: null, members: [], stops: [], exps: [], err: '', ready: false })
-    const B = 'trips/' + code, up = (p) => setS((x) => ({ ...x, ...p })), E = (e) => up({ err: e.message, ready: true })
-    const list = (q) => q.docs.map((d) => ({ id: d.id, ...d.data() }))
-    const u = [
-      onSnapshot(D(B), (d) => (d.exists() ? up({ trip: d.data(), ready: true }) : up({ err: 'Trip not found', ready: true })), E),
-      onSnapshot(C(B + '/members'), (q) => up({ members: list(q) }), E),
-      onSnapshot(C(B + '/stops'), (q) => up({ stops: list(q).sort((a, b) => a.ord - b.ord) }), E),
-      onSnapshot(C(B + '/expenses'), (q) => up({ exps: list(q).sort((a, b) => (a.date < b.date ? -1 : 1)) }), E),
-    ]
-    return () => u.forEach((f) => f())
-  }, [code])
-  return s
-}
-async function mkTrip(id, trip, members, stops, exps) {
-  const B = 'trips/' + id
-  await setDoc(D(B), trip)
-  await Promise.all([
-    ...members.map((m) => setDoc(D(`${B}/members/${m.id}`), m.d)),
-    ...stops.map((x) => setDoc(D(`${B}/stops/${x.id}`), x.d)),
-    ...exps.map((e) => setDoc(D(`${B}/expenses/${e.id}`), e.d)),
-  ])
+function settle(members, exps) {
+  const b = balances(members, exps), cr = [], db2 = [], out = []
+  members.forEach((m) => {
+    const n = b[m.id].paid - b[m.id].cons
+    if (n > 0) cr.push({ id: m.id, a: n })
+    else if (n < 0) db2.push({ id: m.id, a: -n })
+  })
+  cr.sort((x, y) => y.a - x.a)
+  db2.sort((x, y) => y.a - x.a)
+  let i = 0, j = 0
+  while (i < db2.length && j < cr.length) {
+    const a = Math.min(db2[i].a, cr[j].a)
+    out.push({ f: db2[i].id, t: cr[j].id, a })
+    if ((db2[i].a -= a) === 0) i++
+    if ((cr[j].a -= a) === 0) j++
+  }
+  return out
 }
 
 async function mkTrip(id, trip, members, stops, exps) {
@@ -77,253 +87,754 @@ async function mkTrip(id, trip, members, stops, exps) {
   await batch.commit()
 }
 
-/* ---------- small UI pieces ---------- */
-const useF = (init) => { const [f, s] = useState(init); return [f, (k) => (e) => s((p) => ({ ...p, [k]: e.target.value })), s] }
-const F = ({ l, v, on, t = 'text' }) => (<><label>{l}</label><input type={t} value={v ?? ''} onChange={on} /></>)
-function Modal({ title, onSave, onClose, children }) {
-  const [err, setErr] = useState('')
-  const go = async () => { try { await onSave(); onClose() } catch (e) { setErr(e.message || 'Something went wrong') } }
+async function delTrip(id) {
+  const B = 'trips/' + id
+  for (const sub of ['members', 'stops', 'expenses']) {
+    const snap = await getDocs(C(`${B}/${sub}`))
+    await Promise.all(snap.docs.map((d) => deleteDoc(D(`${B}/${sub}/${d.id}`))))
+  }
+  await deleteDoc(D(B))
+}
+
+function useTrip(code) {
+  const [s, set] = useState({ trip: null, members: [], stops: [], exps: [], err: '', ready: false })
+  useEffect(() => {
+    if (!code) {
+      set({ trip: null, members: [], stops: [], exps: [], err: '', ready: false })
+      return
+    }
+    const B = 'trips/' + code, st = { trip: null, members: [], stops: [], exps: [], err: '', ready: false }
+    const up = (p) => set((prev) => ({ ...prev, ...p }))
+    const u = [
+      onSnapshot(
+        D(B),
+        (d) => {
+          st.trip = d.exists() ? d.data() : null
+          st.err = d.exists() ? '' : 'Trip not found — check the code.'
+          st.ready = true
+          up(st)
+        },
+        (e) => up({ err: e.message, ready: true })
+      ),
+      onSnapshot(C(B + '/members'), (q) => {
+        st.members = q.docs.map((d) => ({ id: d.id, ...d.data() }))
+        up(st)
+      }),
+      onSnapshot(C(B + '/stops'), (q) => {
+        st.stops = q.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (a.ord || 0) - (b.ord || 0))
+        up(st)
+      }),
+      onSnapshot(C(B + '/expenses'), (q) => {
+        st.exps = q.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (b.date || '').localeCompare(a.date || ''))
+        up(st)
+      }),
+    ]
+    return () => u.forEach((f) => f())
+  }, [code])
+  return s
+}
+
+function F({ l, t = 'text', v, on, p, opts, ta }) {
   return (
-    <div className="mb"><div className="mc"><h2>{title}</h2>{children}
-      {err && <div className="bad" style={{ marginTop: 8 }}>{err}</div>}
-      <div className="r sp"><button className="g" onClick={onClose}>Cancel</button><button onClick={go}>Save</button></div>
-    </div></div>
+    <>
+      <label>{l}</label>
+      {opts ? (
+        <select value={v} onChange={(e) => on(e.target.value)}>
+          {opts.map(([k, x]) => (
+            <option key={k} value={k}>
+              {x}
+            </option>
+          ))}
+        </select>
+      ) : ta ? (
+        <textarea rows={2} value={v} placeholder={p} onChange={(e) => on(e.target.value)} />
+      ) : (
+        <input type={t} step={t === 'number' ? '0.01' : undefined} value={v} placeholder={p} onChange={(e) => on(e.target.value)} />
+      )}
+    </>
+  )
+}
+
+function Modal({ title, onSave, onClose, children }) {
+  const [err, setErr] = useState(''), [busy, setBusy] = useState(false)
+  const go = async () => {
+    setErr('')
+    setBusy(true)
+    try {
+      await onSave()
+      onClose()
+    } catch (e) {
+      setErr(e.message || 'Error')
+    }
+    setBusy(false)
+  }
+  return (
+    <div className="mb" onClick={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="mc">
+        <div className="r sp">
+          <b style={{ fontSize: 17 }}>{title}</b>
+          <button className="g s" onClick={onClose}>
+            ✕
+          </button>
+        </div>
+        {children}
+        {err && (
+          <div className="bad" style={{ marginTop: 8 }}>
+            {err}
+          </div>
+        )}
+        <div className="r">
+          <button className="g" onClick={onClose}>
+            Cancel
+          </button>
+          <button disabled={busy} onClick={go}>
+            {busy ? 'Saving…' : 'Save'}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+const Donut = ({ rows, tot, fmt }) => {
+  let acc = 0
+  return (
+    <div className="r" style={{ gap: 24, justifyContent: 'center' }}>
+      <svg width="160" height="160" viewBox="0 0 42 42">
+        <circle cx="21" cy="21" r="15.915" fill="transparent" stroke="var(--bd)" strokeWidth="5" />
+        {rows.map(([k, v], i) => {
+          const pct = tot ? (v / tot) * 100 : 0
+          const seg = (
+            <circle
+              key={k}
+              cx="21"
+              cy="21"
+              r="15.915"
+              fill="transparent"
+              stroke={COL_PALETTE[i % COL_PALETTE.length]}
+              strokeWidth="5"
+              strokeDasharray={`${pct} ${100 - pct}`}
+              strokeDashoffset={25 - acc}
+            />
+          )
+          acc += pct
+          return seg
+        })}
+        <text x="21" y="19.5" textAnchor="middle" fill="var(--mu)" fontSize="2.6">
+          Total
+        </text>
+        <text x="21" y="23.5" textAnchor="middle" fill="var(--tx)" fontSize="3.4" fontWeight="700">
+          {fmt(tot)}
+        </text>
+      </svg>
+      <div style={{ flex: 1, minWidth: 160 }}>
+        {rows.map(([k, v], i) => (
+          <div className="r sp" key={k} style={{ margin: '6px 0' }}>
+            <span>
+              <b style={{ color: COL_PALETTE[i % COL_PALETTE.length] }}>●</b> {k}{' '}
+              <span className="mu">({tot ? Math.round((v / tot) * 100) : 0}%)</span>
+            </span>
+            <b>{fmt(v)}</b>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+const DayChart = ({ rows, fmt }) => {
+  const mx = Math.max(1, ...rows.map((r) => r[1]))
+  return (
+    <div style={{ display: 'flex', alignItems: 'flex-end', gap: 12, height: 150, paddingTop: 22 }}>
+      {rows.map(([k, v]) => (
+        <div key={k} style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
+          <span className="mu" style={{ fontSize: 11 }}>
+            {fmt(v)}
+          </span>
+          <div
+            style={{
+              width: '100%',
+              maxWidth: 34,
+              height: Math.max(8, (v / mx) * 100),
+              borderRadius: '6px 6px 2px 2px',
+              background: 'linear-gradient(180deg,var(--pr),#e11d48)',
+              transition: 'height .4s ease',
+            }}
+          />
+          <span className="mu" style={{ fontSize: 11 }}>
+            {k.slice(5)}
+          </span>
+        </div>
+      ))}
+    </div>
   )
 }
 
 export default function App() {
-  const [uid, setUid] = useState(null), [code, setCode] = useState(null), [tab, setTab] = useState('route'), [modal, setModal] = useState(null), [authErr, setAuthErr] = useState('')
+  const [user, setUser] = useState(undefined)
+  const [code, setCode] = useState(null)
+  const [tab, setTab] = useState('route')
+  const [modal, setModal] = useState(null)
+  const [authErr, setAuthErr] = useState('')
   const [busy, setBusy] = useState(false)
+  const [pendingJoin, setPendingJoin] = useState(null)
+
+  const uid = user?.uid || null
   const T = useTrip(code), { trip, members, stops, exps } = T
-  useEffect(() => { getUid().then(setUid).catch((e) => setAuthErr(e.message)) }, [])
+
   useEffect(() => {
     const j = new URLSearchParams(window.location.search).get('join')
     if (j) {
-      setModal(<JoinTrip fixed={j.trim().toUpperCase()} />)
+      setPendingJoin(j.trim().toUpperCase())
       window.history.replaceState({}, '', window.location.pathname)
     }
+    return onAuthStateChanged(auth, (u) => {
+      setUser(u || null)
+      if (u?.displayName && !store('nm')) store('nm', u.displayName)
+    })
   }, [])
+
+  useEffect(() => {
+    if (user && pendingJoin) {
+      setModal(<JoinTrip fixed={pendingJoin} />)
+      setPendingJoin(null)
+    }
+  }, [user, pendingJoin])
+
+  useEffect(() => {
+    if (code && trip?.name) {
+      const l = store('ts') || []
+      const idx = l.findIndex((x) => x.c === code)
+      if (idx >= 0 && l[idx].n !== trip.name) {
+        l[idx].n = trip.name
+        store('ts', l)
+      }
+    }
+  }, [code, trip?.name])
+
   const me = members.find((m) => m.uid === uid), admin = me?.role === 'admin'
-  const cur = trip?.cur || 'INR', nm = (id) => members.find((m) => m.id === id)?.name || '?'
-  const fmt = (p) => { try { return (p / 100).toLocaleString(undefined, { style: 'currency', currency: cur }) } catch { return (p / 100).toFixed(2) } }
+  const cur = trip?.cur || 'INR'
+  const nm = (id) => members.find((m) => m.id === id)?.name || '?'
+  const fmt = (p) => {
+    try {
+      return (p / 100).toLocaleString(undefined, { style: 'currency', currency: cur })
+    } catch {
+      return (p / 100).toFixed(2)
+    }
+  }
   const dayN = (d) => (trip?.start ? Math.round((new Date(d) - new Date(trip.start)) / 864e5) + 1 : '')
   const col = (n) => 'trips/' + code + '/' + n
   const close = () => setModal(null)
-  const open = (c) => { setCode(c); setTab('route'); const l = store('ts') || []; if (!l.find((x) => x.c === c)) store('ts', [...l, { c, n: '' }]) }
+  const open = (c) => {
+    setCode(c)
+    setTab('route')
+    const l = store('ts') || []
+    if (!l.find((x) => x.c === c)) store('ts', [...l, { c, n: '' }])
+  }
 
   /* ----- home ----- */
   const NewTrip = () => {
-    const [f, s] = useF({ n: '', o: '', d: '', st: today(), en: today(), c: 'INR', u: store('nm') || '' })
+    const [f, s] = useState({ n: '', o: '', d: '', st: today(), en: today(), c: 'INR', u: store('nm') || user?.displayName || '' })
     return (
-      <Modal title="New trip" onClose={close} onSave={async () => {
-        if (!f.n || !f.o || !f.d || !f.u) throw Error('Fill name, origin, destination and your name')
-        store('nm', f.u); const id = newCode(), st = (name, ord) => ({ id: rid(), d: { name, ord, mode: 'car', arr: '', dep: '', stay: '', notes: '' } })
-        await mkTrip(id, { name: f.n, origin: f.o, dest: f.d, start: f.st, end: f.en, cur: (f.c || 'INR').toUpperCase(), closed: false },
-          [{ id: rid(), d: { name: f.u, uid, role: 'admin', joined: f.st, left: null } }], [st(f.o, 0), st(f.d, 1000)], [])
-        store('ts', [...(store('ts') || []), { c: id, n: f.n }]); open(id)
-      }}>
-        <F l="Trip name" v={f.n} on={s('n')} /><F l="Origin" v={f.o} on={s('o')} /><F l="Destination" v={f.d} on={s('d')} />
-        <F l="Start date" t="date" v={f.st} on={s('st')} /><F l="End date" t="date" v={f.en} on={s('en')} />
-        <F l="Base currency (ISO code)" v={f.c} on={s('c')} /><F l="Your name" v={f.u} on={s('u')} />
+      <Modal
+        title="New trip"
+        onClose={close}
+        onSave={async () => {
+          if (!f.n || !f.o || !f.d || !f.u) throw Error('Fill name, origin, destination and your name')
+          store('nm', f.u)
+          const id = newCode()
+          const st = (name, ord) => ({ id: rid(), d: { name, ord, mode: 'car', arr: '', dep: '', stay: '', notes: '' } })
+          await mkTrip(
+            id,
+            { name: f.n, origin: f.o, dest: f.d, start: f.st, end: f.en, cur: (f.c || 'INR').toUpperCase(), closed: false },
+            [{ id: rid(), d: { name: f.u, uid, role: 'admin', joined: f.st, left: null } }],
+            [st(f.o, 0), st(f.d, 1000)],
+            []
+          )
+          store('ts', [...(store('ts') || []), { c: id, n: f.n }])
+          open(id)
+        }}
+      >
+        <F l="Trip name" v={f.n} on={(v) => s({ ...f, n: v })} />
+        <F l="Origin" v={f.o} on={(v) => s({ ...f, o: v })} />
+        <F l="Destination" v={f.d} on={(v) => s({ ...f, d: v })} />
+        <F l="Start date" t="date" v={f.st} on={(v) => s({ ...f, st: v })} />
+        <F l="End date" t="date" v={f.en} on={(v) => s({ ...f, en: v })} />
+        <F l="Base currency (ISO code)" v={f.c} on={(v) => s({ ...f, c: v })} />
+        <F l="Your name" v={f.u} on={(v) => s({ ...f, u: v })} />
       </Modal>
     )
   }
+
   const JoinTrip = ({ fixed }) => {
-    const [f, s] = useF({ c: fixed || '', u: store('nm') || '' })
+    const [f, s] = useState({ c: fixed || '', u: store('nm') || user?.displayName || '', j: today(), cl: '' })
     return (
-      <Modal title="Join a trip" onClose={close} onSave={async () => {
-        const c = f.c.trim().toUpperCase()
-        if (!c || !f.u) throw Error('Enter code and name')
-        if (!(await getDoc(D('trips/' + c))).exists()) throw Error('No trip with that code')
-        store('nm', f.u)
-        const ex = await getDocs(C(`trips/${c}/members`))
-        if (!ex.docs.find((d) => d.data().uid === uid)) await setDoc(D(`trips/${c}/members/${rid()}`), { name: f.u, uid, role: 'member', joined: today(), left: null })
-        open(c)
-      }}>
-        {!fixed && <F l="Join code" v={f.c} on={s('c')} />}<F l="Your name" v={f.u} on={s('u')} />
+      <Modal
+        title="Join trip"
+        onClose={close}
+        onSave={async () => {
+          const id = (fixed || f.c).trim().toUpperCase()
+          if (!id || !f.u) throw Error('Enter code and your name')
+          const snap = await getDoc(D('trips/' + id))
+          if (!snap.exists()) throw Error('Trip not found')
+          store('nm', f.u)
+          const ms = await getDocs(C(`trips/${id}/members`))
+          const ex = ms.docs.find((d) => d.data().uid === uid)
+          if (!ex) {
+            if (f.cl) await updateDoc(D(`trips/${id}/members/${f.cl}`), { uid })
+            else await setDoc(D(`trips/${id}/members/${rid()}`), { name: f.u, uid, role: 'member', joined: f.j, left: null })
+          }
+          store('ts', [...(store('ts') || []).filter((x) => x.c !== id), { c: id, n: snap.data().name }])
+          open(id)
+        }}
+      >
+        {!fixed && <F l="Trip code" v={f.c} on={(v) => s({ ...f, c: v })} />}
+        <F l="Your name" v={f.u} on={(v) => s({ ...f, u: v })} />
+        <F l="Joined on" t="date" v={f.j} on={(v) => s({ ...f, j: v })} />
+        <F l="Or claim existing member ID (optional)" v={f.cl} on={(v) => s({ ...f, cl: v })} />
       </Modal>
     )
   }
+
   const demo = async () => {
     if (busy) return
     setBusy(true)
     try {
-      const u = store('nm') || 'Aman', id = newCode(), mem = (name, joined, role = 'member', id2 = rid()) => ({ id: id2, d: { name, uid: null, role, joined, left: null } })
-      const am = { id: rid(), d: { name: u, uid, role: 'admin', joined: '2026-12-01', left: null } }, R = mem('Riya', '2026-12-01'), K = mem('Karan', '2026-12-01'), N = mem('Neha', '2026-12-04')
+      const currentUid = await getUid()
+      const u = store('nm') || user?.displayName || 'Aman'
+      const id = newCode()
+      const mem = (name, joined, role = 'member', id2 = rid()) => ({ id: id2, d: { name, uid: null, role, joined, left: null } })
+      const am = { id: rid(), d: { name: u, uid: currentUid, role: 'admin', joined: '2026-12-01', left: null } }
+      const R = mem('Riya', '2026-12-01'), K = mem('Karan', '2026-12-01'), N = mem('Neha', '2026-12-04')
       const P = ['Delhi', 'Jaipur', 'Ajmer', 'Pushkar', 'Udaipur'], md = ['train', 'car', 'car', 'bus', 'car']
       const st = P.map((n, i) => ({ id: rid(), d: { name: n, ord: i * 100, mode: md[i], arr: '', dep: '', stay: '', notes: '' } }))
-      const x = (title, a, cat, d, p, w, fixed) => ({ id: rid(), d: { title, amt: a * 100, cat, date: '2026-12-0' + d, paidBy: p.id, split: 'equal', fixed: !!fixed, people: w.map((z) => z.id), exact: {} } })
+      const x = (title, a, cat, d, p, w, fixed) => ({
+        id: rid(),
+        d: { title, amt: a * 100, cat, date: '2026-12-0' + d, paidBy: p.id, split: 'equal', fixed: !!fixed, people: w.map((z) => z.id), exact: {} },
+      })
       const all3 = [am, R, K]
-      await mkTrip(id, { name: 'Rajasthan Trip (demo)', origin: 'Delhi', dest: 'Udaipur', start: '2026-12-01', end: '2026-12-06', cur: 'INR', closed: false }, [am, R, K, N], st,
-        [x('Jaipur hotel', 9000, 'stay', 1, am, all3, 1), x('Dinner in Jaipur', 2400, 'food', 2, R, all3), x('Ajmer cab', 3000, 'transport', 3, am, all3), x('Scooter rental', 1200, 'transport', 4, K, [am, R, K, N]), x('Pushkar lunch', 1000, 'food', 5, N, [am, R, K, N])])
-      store('ts', [...(store('ts') || []), { c: id, n: 'Rajasthan Trip (demo)' }]); open(id)
+      await mkTrip(
+        id,
+        { name: 'Rajasthan Trip (demo)', origin: 'Delhi', dest: 'Udaipur', start: '2026-12-01', end: '2026-12-06', cur: 'INR', closed: false },
+        [am, R, K, N],
+        st,
+        [
+          x('Jaipur hotel', 9000, 'stay', 1, am, all3, 1),
+          x('Dinner in Jaipur', 2400, 'food', 2, R, all3),
+          x('Ajmer cab', 3000, 'transport', 3, am, all3),
+          x('Scooter rental', 1200, 'transport', 4, K, [am, R, K, N]),
+          x('Pushkar lunch', 1000, 'food', 5, N, [am, R, K, N]),
+        ]
+      )
+      store('ts', [...(store('ts') || []), { c: id, n: 'Rajasthan Trip (demo)' }])
+      open(id)
+    } catch (e) {
+      setAuthErr(e.message || 'Demo creation failed')
     } finally {
       setBusy(false)
     }
   }
 
-  /* ----- route ----- */
-  const StopForm = ({ title, init, onDone }) => {
-    const [f, s] = useF(init)
+  /* ----- stops ----- */
+  const StopM = ({ x, ord }) => {
+    const [f, s] = useState(x || { name: '', ord, mode: 'car', arr: '', dep: '', stay: '', notes: '' })
     return (
-      <Modal title={title} onClose={close} onSave={async () => { if (!f.name) throw Error('Name required'); await onDone(f) }}>
-        <F l="Name" v={f.name} on={s('name')} /><F l="Planned arrival" t="datetime-local" v={f.arr} on={s('arr')} />
-        <F l="Planned departure" t="datetime-local" v={f.dep} on={s('dep')} /><F l="Duration of stay" v={f.stay} on={s('stay')} />
-        <label>Notes</label><textarea value={f.notes} onChange={s('notes')} />
+      <Modal
+        title={x ? 'Edit stop' : 'Add stop'}
+        onClose={close}
+        onSave={async () => {
+          if (!f.name) throw Error('Enter stop name')
+          x
+            ? await updateDoc(D(col('stops/' + x.id)), { name: f.name, arr: f.arr, dep: f.dep, stay: f.stay, notes: f.notes })
+            : await setDoc(D(col('stops/' + rid())), f)
+        }}
+      >
+        <F l="Place / city" v={f.name} on={(v) => s({ ...f, name: v })} />
+        {!x && <F l="Mode from previous" v={f.mode} opts={MODES} on={(v) => s({ ...f, mode: v })} />}
+        <F l="Planned arrival" t="datetime-local" v={f.arr} on={(v) => s({ ...f, arr: v })} />
+        <F l="Planned departure" t="datetime-local" v={f.dep} on={(v) => s({ ...f, dep: v })} />
+        <F l="Duration of stay" v={f.stay} p="e.g. 2 nights / 4h" on={(v) => s({ ...f, stay: v })} />
+        <F l="Notes" ta v={f.notes} on={(v) => s({ ...f, notes: v })} />
       </Modal>
     )
   }
-  const move = async (i, d) => {
-    const a = stops[i], b = stops[i + d]; if (!b) return
-    await updateDoc(D(`${col('stops')}/${a.id}`), { ord: b.ord }); await updateDoc(D(`${col('stops')}/${b.id}`), { ord: a.ord })
-  }
-  const Route = () => !stops.length ? <div className="c mu">No stops yet.</div> : stops.map((s, i) => {
-    const n = stops[i + 1]
-    return (
-      <div key={s.id}>
-        <div className="c">
-          <div className="r sp"><b>{i + 1}. {s.name}</b>
-            <span className="r">
-              <button className="g s" onClick={() => move(i, -1)}>▲</button><button className="g s" onClick={() => move(i, 1)}>▼</button>
-              <button className="g s" onClick={() => setModal(<StopForm title="Edit stop" init={s} onDone={(f) => updateDoc(D(`${col('stops')}/${s.id}`), { name: f.name, arr: f.arr, dep: f.dep, stay: f.stay, notes: f.notes })} />)}>✎</button>
-              {i > 0 && n && <button className="g s" onClick={() => deleteDoc(D(`${col('stops')}/${s.id}`))}>✕</button>}
-            </span></div>
-          <div className="mu">{s.arr && 'Arrive ' + s.arr.replace('T', ' ')}{s.dep && ' · Depart ' + s.dep.replace('T', ' ')}{s.stay && ' · Stay ' + s.stay}</div>
-          {s.notes && <div>{s.notes}</div>}
-        </div>
-        {n && (
-          <div className="leg">
-            <select value={s.mode} onChange={(e) => updateDoc(D(`${col('stops')}/${s.id}`), { mode: e.target.value })}>
-              {Object.entries(MODES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-            </select>
-            <button className="g s" onClick={() => setModal(<StopForm title={'New stop after ' + s.name} init={{ name: '', arr: '', dep: '', stay: '', notes: '' }}
-              onDone={(f) => setDoc(D(`${col('stops')}/${rid()}`), { ...f, mode: s.mode || 'car', ord: (s.ord + n.ord) / 2 })} />)}>＋ stop here</button>
-          </div>
-        )}
-      </div>
-    )
-  })
 
-  /* ----- expenses ----- */
-  const ExpForm = ({ e }) => {
-    const d0 = e.date || today(), ids = new Set(e.people || [])
-    const [f, s, setF] = useF({ title: e.title || '', amt: e.amt != null ? e.amt / 100 : '', cat: e.cat || 'food', date: d0, paidBy: e.paidBy || me?.id || members[0]?.id, split: e.split || 'equal', fixed: !!e.fixed })
-    const [sel, setSel] = useState(() => Object.fromEntries(members.map((m) => [m.id, e.id ? ids.has(m.id) : eligible(m, d0)])))
-    const [ex, setEx] = useState(() => Object.fromEntries(members.map((m) => [m.id, e.exact?.[m.id] != null ? e.exact[m.id] / 100 : ''])))
-    const onDate = (ev) => { const d = ev.target.value; setF((p) => ({ ...p, date: d })); setSel(Object.fromEntries(members.map((m) => [m.id, eligible(m, d)]))) }
-    const save = async () => {
-      const amt = Math.round(parseFloat(f.amt) * 100), o = { title: f.title, amt, cat: f.cat, date: f.date, paidBy: f.paidBy, split: f.split, fixed: f.fixed, people: [], exact: {}, by: e.by || uid }
-      if (!o.title || !(amt > 0) || !o.date) throw Error('Enter title, amount and date')
-      if (f.split === 'exact') {
-        let t = 0
-        members.forEach((m) => { const v = Math.round(parseFloat(ex[m.id]) * 100); if (v > 0) { o.exact[m.id] = v; o.people.push(m.id); t += v } })
-        if (!o.people.length || t !== amt) throw Error(`Exact amounts must add up to ${fmt(amt)} (now ${fmt(t)})`)
-      } else { o.people = members.filter((m) => sel[m.id]).map((m) => m.id); if (!o.people.length) throw Error('Pick at least one person') }
-      await setDoc(D(`${col('expenses')}/${e.id || rid()}`), o)
-    }
-    return (
-      <Modal title={e.id ? 'Edit expense' : 'Add expense'} onClose={close} onSave={save}>
-        <F l="Title" v={f.title} on={s('title')} /><F l={`Amount (${cur})`} t="number" v={f.amt} on={s('amt')} />
-        <label>Category</label><select value={f.cat} onChange={s('cat')}>{CATS.map((c) => <option key={c}>{c}</option>)}</select>
-        <F l="Date" t="date" v={f.date} on={onDate} />
-        <label>Paid by</label><select value={f.paidBy} onChange={s('paidBy')}>{members.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}</select>
-        <label>Split</label><select value={f.split} onChange={s('split')}><option value="equal">Equally among selected</option><option value="exact">Exact amounts</option></select>
-        <label><input type="checkbox" style={{ width: 'auto' }} checked={f.fixed} onChange={(ev) => setF((p) => ({ ...p, fixed: ev.target.checked }))} /> Fixed / pre-booked cost</label>
-        <label>Split among{admin ? ' (admin can include inactive people)' : ''}</label>
-        {members.map((m) => {
-          const el = eligible(m, f.date)
+  const swap = async (i, d) => {
+    const a = stops[i], b = stops[i + d]
+    if (!b) return
+    await Promise.all([
+      updateDoc(D(col('stops/' + a.id)), { ord: b.ord }),
+      updateDoc(D(col('stops/' + b.id)), { ord: a.ord }),
+    ])
+  }
+
+  const Route = () => (
+    <div className="grid2">
+      <div>
+        <div className="r sp">
+          <h2>Itinerary ({stops.length} stops)</h2>
+          <button onClick={() => setModal(<StopM ord={(stops[stops.length - 1]?.ord || 0) + 100} />)}>＋ Add stop</button>
+        </div>
+        {stops.map((s, i) => {
+          const prev = stops[i - 1], next = stops[i + 1]
+          const mid = prev ? (prev.ord + s.ord) / 2 : (s.ord || 0) - 50
           return (
-            <div className="pp" key={m.id}>
-              {f.split === 'equal' && <input type="checkbox" checked={!!sel[m.id]} disabled={!admin && !el} onChange={(ev) => setSel((p) => ({ ...p, [m.id]: ev.target.checked }))} />}
-              <span style={{ flex: 1 }}>{m.name} <span className="mu">{!el && '(not active on this date)'}</span></span>
-              {f.split === 'exact' && <input style={{ width: 100 }} type="number" step="0.01" value={ex[m.id]} onChange={(ev) => setEx((p) => ({ ...p, [m.id]: ev.target.value }))} />}
+            <div key={s.id}>
+              {i > 0 && (
+                <div className="leg">
+                  <select value={s.mode || 'car'} onChange={(e) => updateDoc(D(col('stops/' + s.id)), { mode: e.target.value })}>
+                    {MODES.map(([k, x]) => (
+                      <option key={k} value={k}>
+                        {x}
+                      </option>
+                    ))}
+                  </select>
+                  <button className="g s" onClick={() => setModal(<StopM ord={mid} />)}>
+                    ＋ insert stop
+                  </button>
+                </div>
+              )}
+              <div className="c">
+                <div className="r sp">
+                  <div>
+                    <span className="pin">{i + 1}</span>
+                    <b>{s.name}</b>
+                    {i === 0 && <span className="tag">origin</span>}
+                    {i === stops.length - 1 && i > 0 && <span className="tag">destination</span>}
+                  </div>
+                  <div className="r">
+                    {i > 0 && (
+                      <button className="g s" onClick={() => swap(i, -1)}>
+                        ↑
+                      </button>
+                    )}
+                    {next && (
+                      <button className="g s" onClick={() => swap(i, 1)}>
+                        ↓
+                      </button>
+                    )}
+                    <button className="g s" onClick={() => setModal(<StopM x={s} />)}>
+                      Edit
+                    </button>
+                    {stops.length > 2 && (
+                      <button className="g s" onClick={() => deleteDoc(D(col('stops/' + s.id)))}>
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="mu">
+                  {[s.arr && 'Arr ' + s.arr.replace('T', ' '), s.dep && 'Dep ' + s.dep.replace('T', ' '), s.stay]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </div>
+                {s.notes && <div style={{ marginTop: 4 }}>{s.notes}</div>}
+              </div>
             </div>
           )
         })}
-        {e.id && <button className="g s" style={{ marginTop: 10, color: 'var(--bad)' }} onClick={async () => { await deleteDoc(D(`${col('expenses')}/${e.id}`)); close() }}>Delete expense</button>}
+      </div>
+      <div>
+        <h2>Live Route Map</h2>
+        <RouteMap stops={stops} />
+      </div>
+    </div>
+  )
+
+  /* ----- expenses ----- */
+  const ExpM = ({ x }) => {
+    const idate = x?.date || trip.start || today()
+    const [f, s] = useState(() => ({
+      title: x?.title || '',
+      amt: x ? (x.amt / 100).toString() : '',
+      cat: x?.cat || 'food',
+      date: idate,
+      paidBy: x?.paidBy || me?.id || members[0]?.id || '',
+      split: x?.split || 'equal',
+      fixed: !!x?.fixed,
+      people: x?.people || members.filter((m) => eligible(m, idate)).map((m) => m.id),
+      exact: x ? Object.fromEntries(Object.entries(x.exact || {}).map(([k, v]) => [k, (v / 100).toString()])) : {},
+    }))
+    const setDate = (d) =>
+      s((p) => ({
+        ...p,
+        date: d,
+        people: admin ? p.people : p.people.filter((id) => eligible(members.find((m) => m.id === id) || {}, d)),
+      }))
+    const tog = (id) =>
+      s((p) => ({ ...p, people: p.people.includes(id) ? p.people.filter((i) => i !== id) : [...p.people, id] }))
+    const total = Math.round(parseFloat(f.amt || 0) * 100)
+    const ex = {}
+    let sum = 0
+    members.forEach((m) => {
+      const v = Math.round(parseFloat(f.exact[m.id] || 0) * 100)
+      if (v > 0) {
+        ex[m.id] = v
+        sum += v
+      }
+    })
+    return (
+      <Modal
+        title={x ? 'Edit expense' : 'Add expense'}
+        onClose={close}
+        onSave={async () => {
+          if (!f.title || !(total > 0)) throw Error('Enter title and positive amount')
+          if (f.split === 'equal' && !f.people.length) throw Error('Select at least one participant')
+          if (f.split === 'exact' && sum !== total)
+            throw Error(`Exact shares (${fmt(sum)}) must equal total (${fmt(total)})`)
+          const d = {
+            title: f.title,
+            amt: total,
+            cat: f.cat,
+            date: f.date,
+            paidBy: f.paidBy,
+            split: f.split,
+            fixed: f.fixed,
+            people: f.split === 'equal' ? f.people : Object.keys(ex),
+            exact: f.split === 'exact' ? ex : {},
+          }
+          x ? await updateDoc(D(col('expenses/' + x.id)), d) : await setDoc(D(col('expenses/' + rid())), d)
+        }}
+      >
+        <F l="Title" v={f.title} on={(v) => s({ ...f, title: v })} />
+        <F l={`Amount (${cur})`} t="number" v={f.amt} on={(v) => s({ ...f, amt: v })} />
+        <F l="Category" v={f.cat} opts={CATS.map((c) => [c, c[0].toUpperCase() + c.slice(1)])} on={(v) => s({ ...f, cat: v })} />
+        <F l="Date" t="date" v={f.date} on={setDate} />
+        <F l="Paid by" v={f.paidBy} opts={members.map((m) => [m.id, m.name])} on={(v) => s({ ...f, paidBy: v })} />
+        <label className="pp">
+          <input type="checkbox" checked={f.fixed} onChange={(e) => s({ ...f, fixed: e.target.checked })} /> Fixed / pre-booked cost (hotel, cab, rental)
+        </label>
+        <F
+          l="Split type"
+          v={f.split}
+          opts={[
+            ['equal', 'Equal among selected'],
+            ['exact', 'Exact amounts per person'],
+          ]}
+          on={(v) => s({ ...f, split: v })}
+        />
+        <label>
+          Participants{' '}
+          {f.split === 'exact' && (
+            <span className={sum === total ? 'ok' : 'bad'}>
+              ({fmt(sum)} / {fmt(total)})
+            </span>
+          )}
+        </label>
+        {members.map((m) => {
+          const ok = eligible(m, f.date), dis = !ok && !admin
+          return (
+            <div className="pp" key={m.id} style={{ opacity: dis ? 0.5 : 1 }}>
+              {f.split === 'equal' ? (
+                <input type="checkbox" disabled={dis} checked={f.people.includes(m.id)} onChange={() => tog(m.id)} />
+              ) : (
+                <input
+                  type="number"
+                  step="0.01"
+                  disabled={dis}
+                  style={{ width: 95 }}
+                  placeholder="0.00"
+                  value={f.exact[m.id] || ''}
+                  onChange={(e) => s({ ...f, exact: { ...f.exact, [m.id]: e.target.value } })}
+                />
+              )}
+              <span>
+                {m.name} {!ok && <span className="mu">({f.date < m.joined ? 'joined ' + m.joined : 'left ' + m.left})</span>}
+              </span>
+            </div>
+          )
+        })}
       </Modal>
     )
   }
-  const Expenses = () => (
-    <>
-      <button disabled={trip.closed} onClick={() => setModal(<ExpForm e={{}} />)}>＋ Add expense</button>
-      {!exps.length ? <div className="c mu" style={{ marginTop: 10 }}>No expenses yet.</div> : [...exps].reverse().map((e) => (
-        <div className="c r sp" key={e.id}>
-          <div><b>{e.title}</b>{e.fixed && <span className="tag">fixed</span>}<span className="tag">{e.cat}</span>
-            <div className="mu">{e.date} (Day {dayN(e.date)}) · {nm(e.paidBy)} paid · {e.split} · {Object.keys(shares(e)).length} people</div></div>
-          <div className="r"><b>{fmt(e.amt)}</b><button className="g s" onClick={() => setModal(<ExpForm e={e} />)}>✎</button></div>
+
+  const Exps = () => {
+    const [cf, sc] = useState('all')
+    const list = exps.filter((e) => (cf === 'all' ? true : cf === 'fixed' ? e.fixed : e.cat === cf))
+    return (
+      <>
+        <div className="r sp">
+          <h2>Expenses ({list.length})</h2>
+          {!trip.closed && <button onClick={() => setModal(<ExpM />)}>＋ Add expense</button>}
         </div>
-      ))}
-    </>
-  )
+        <div className="r" style={{ marginBottom: 4 }}>
+          {['all', 'fixed', ...CATS].map((c) => (
+            <button key={c} className={cf === c ? 's' : 'g s'} onClick={() => sc(c)}>
+              {c}
+            </button>
+          ))}
+        </div>
+        {list.length ? (
+          list.map((e) => {
+            const sp = splitOf(e)
+            return (
+              <div className="c" key={e.id}>
+                <div className="r sp">
+                  <div>
+                    <b>{e.title}</b>
+                    <span className="tag">{e.cat}</span>
+                    {e.fixed && <span className="tag">fixed</span>}
+                  </div>
+                  <b>{fmt(e.amt)}</b>
+                </div>
+                <div className="mu">
+                  Day {dayN(e.date)} ({e.date}) · Paid by <b>{nm(e.paidBy)}</b> · Split:{' '}
+                  {Object.entries(sp)
+                    .map(([id, v]) => `${nm(id)} (${fmt(v)})`)
+                    .join(', ')}
+                </div>
+                {!trip.closed && (me?.id === e.paidBy || admin) && (
+                  <div className="r" style={{ marginTop: 6 }}>
+                    <button className="g s" onClick={() => setModal(<ExpM x={e} />)}>
+                      Edit
+                    </button>
+                    <button className="g s" onClick={() => deleteDoc(D(col('expenses/' + e.id)))}>
+                      Delete
+                    </button>
+                  </div>
+                )}
+              </div>
+            )
+          })
+        ) : (
+          <div className="c mu">No expenses yet.</div>
+        )}
+      </>
+    )
+  }
 
   /* ----- people ----- */
-  const People = () => (
-    <>
-      <div className="c mu">Share the code <b>{code}</b>. Joining records today as the join date; people are only charged for expenses dated on or after it (and on or before their leave date).</div>
-      {members.map((m) => (
-        <div className="c r sp" key={m.id}>
-          <div><b>{m.name}</b>{m.role === 'admin' && <span className="tag">admin</span>}{m.uid === uid && <span className="tag">you</span>}
-            <div className="mu">Joined {m.joined}{m.left && ' · Left ' + m.left}</div></div>
-          {admin && <div className="r">
-            <button className="g s" onClick={() => updateDoc(D(`${col('members')}/${m.id}`), { left: m.left ? null : today() })}>{m.left ? 'Rejoin' : 'Mark left'}</button>
-            {m.role !== 'admin' && <button className="g s" onClick={() => updateDoc(D(`${col('members')}/${m.id}`), { role: 'admin' })}>Make admin</button>}
-          </div>}
-        </div>
-      ))}
-      {admin ? <button onClick={() => setModal(<AddPerson />)}>＋ Add person</button> : !me && <button onClick={() => setModal(<JoinTrip fixed={code} />)}>Join this trip</button>}
-    </>
-  )
-  const AddPerson = () => {
-    const [f, s] = useF({ n: '', j: today() })
+  const AddM = () => {
+    const [f, s] = useState({ n: '', j: trip.start || today() })
     return (
-      <Modal title="Add person" onClose={close} onSave={async () => { if (!f.n) throw Error('Enter a name'); await setDoc(D(`${col('members')}/${rid()}`), { name: f.n, uid: null, role: 'member', joined: f.j, left: null }) }}>
-        <F l="Name" v={f.n} on={s('n')} /><F l="Join date" t="date" v={f.j} on={s('j')} />
+      <Modal
+        title="Add member"
+        onClose={close}
+        onSave={async () => {
+          if (!f.n) throw Error('Enter name')
+          await setDoc(D(col('members/' + rid())), { name: f.n, uid: null, role: 'member', joined: f.j, left: null })
+        }}
+      >
+        <F l="Name" v={f.n} on={(v) => s({ ...f, n: v })} />
+        <F l="Joined date" t="date" v={f.j} on={(v) => s({ ...f, j: v })} />
       </Modal>
     )
   }
 
-  /* ----- settle / analysis ----- */
-  const Bars = ({ rows }) => {
-    const mx = Math.max(1, ...rows.map((r) => r[1]))
-    return rows.length ? rows.map((r) => (
-      <div className="r" style={{ flexWrap: 'nowrap' }} key={r[0]}>
-        <span style={{ width: 110 }} className="mu">{r[0]}</span>
-        <div style={{ flex: 1 }}><div className="bar" style={{ width: (r[1] / mx) * 100 + '%' }} /></div>
-        <span style={{ width: 90, textAlign: 'right' }}>{fmt(r[1])}</span>
+  const People = () => (
+    <>
+      <div className="r sp">
+        <h2>Group ({members.length})</h2>
+        <div className="r">
+          <button
+            className="g"
+            onClick={(ev) => {
+              const url = `${window.location.origin}${window.location.pathname}?join=${code}`
+              navigator.clipboard?.writeText(url)
+              const b = ev.currentTarget
+              b.textContent = 'Link copied!'
+              setTimeout(() => (b.textContent = 'Copy invite link'), 1500)
+            }}
+          >
+            Copy invite link
+          </button>
+          <button onClick={() => setModal(<AddM />)}>＋ Add person</button>
+        </div>
       </div>
-    )) : <span className="mu">No data</span>
-  }
+      {members.map((m) => (
+        <div className="c r sp" key={m.id}>
+          <div>
+            <b>{m.name}</b> <span className="tag">{m.role}</span>
+            {m.uid === uid && <span className="tag">you</span>}
+            {!m.uid && <span className="tag">unclaimed · id:{m.id}</span>}
+            <div className="mu">
+              Joined {m.joined}
+              {m.left ? ` · Left ${m.left}` : ' · Active'}
+            </div>
+          </div>
+          {admin && m.uid !== uid && (
+            <div className="r">
+              <button
+                className="g s"
+                onClick={() => updateDoc(D(col('members/' + m.id)), { role: m.role === 'admin' ? 'member' : 'admin' })}
+              >
+                {m.role === 'admin' ? 'Make member' : 'Make admin'}
+              </button>
+              <button className="g s" onClick={() => updateDoc(D(col('members/' + m.id)), { left: m.left ? null : today() })}>
+                {m.left ? 'Re-activate' : 'Mark left'}
+              </button>
+            </div>
+          )}
+        </div>
+      ))}
+    </>
+  )
+
+  /* ----- settle & insights ----- */
   const Settle = () => {
     const b = balances(members, exps), pl = settle(members, exps), tot = exps.reduce((s, e) => s + e.amt, 0)
-    const grp = (f) => { const o = {}; exps.forEach((e) => { const k = f(e); o[k] = (o[k] || 0) + e.amt }); return Object.entries(o) }
+    const grp = (f) => {
+      const o = {}
+      exps.forEach((e) => {
+        const k = f(e)
+        o[k] = (o[k] || 0) + e.amt
+      })
+      return Object.entries(o)
+    }
+    const maxVal = Math.max(1, ...members.map((m) => Math.max(b[m.id]?.paid || 0, b[m.id]?.cons || 0)))
     return (
       <>
         <div className="c r sp">
-          <div className="r" style={{ gap: 20 }}>
-            <div><div className="mu">Total trip cost</div><b style={{ fontSize: 22 }}>{fmt(tot)}</b></div>
-            <div><div className="mu">Avg. per-person spend</div><b style={{ fontSize: 22 }}>{fmt(members.length ? Math.round(tot / members.length) : 0)}</b></div>
+          <div className="r" style={{ gap: 24 }}>
+            <div>
+              <div className="mu">Total trip cost</div>
+              <b style={{ fontSize: 22 }}>{fmt(tot)}</b>
+            </div>
+            <div>
+              <div className="mu">Avg. per-person spend</div>
+              <b style={{ fontSize: 22 }}>{fmt(members.length ? Math.round(tot / members.length) : 0)}</b>
+            </div>
           </div>
           <div className="r">
-            <button className="g" onClick={(ev) => {
-              const lines = [
-                `🧭 ${trip.name} — Settlement (${fmt(tot)} total, ${fmt(members.length ? Math.round(tot / members.length) : 0)}/person)`,
-                ...(pl.length ? pl.map((p) => `• ${nm(p.f)} pays ${nm(p.t)}: ${fmt(p.a)}`) : ['All settled!'])
-              ].join('\n')
-              navigator.clipboard?.writeText(lines)
-              const b = ev.currentTarget; b.textContent = 'Copied!'; setTimeout(() => (b.textContent = 'Copy summary'), 1500)
-            }}>Copy summary</button>
-
-            <button className="g" onClick={() => {
-              const rows = [['Date', 'Title', 'Category', 'Paid By', 'Amount', 'Split', 'Fixed'],
-                ...exps.map((e) => [e.date, `"${e.title.replace(/"/g, '""')}"`, e.cat, `"${nm(e.paidBy)}"`, (e.amt / 100).toFixed(2), e.split, e.fixed ? 'Yes' : 'No'])]
-              const a = Object.assign(document.createElement('a'), {
-                href: URL.createObjectURL(new Blob([rows.map((r) => r.join(',')).join('\n')], { type: 'text/csv' })),
-                download: `${trip.name.replace(/\s+/g, '_')}_expenses.csv`
-              })
-              a.click()
-            }}>Export CSV</button>
-
+            <button
+              className="g"
+              onClick={(ev) => {
+                const lines = [
+                  `🧭 ${trip.name} — Settlement (${fmt(tot)} total, ${fmt(members.length ? Math.round(tot / members.length) : 0)}/person)`,
+                  ...(pl.length ? pl.map((p) => `• ${nm(p.f)} pays ${nm(p.t)}: ${fmt(p.a)}`) : ['All settled!']),
+                ].join('\n')
+                navigator.clipboard?.writeText(lines)
+                const btn = ev.currentTarget
+                btn.textContent = 'Copied!'
+                setTimeout(() => (btn.textContent = 'Copy summary'), 1500)
+              }}
+            >
+              Copy summary
+            </button>
+            <button
+              className="g"
+              onClick={() => {
+                const rows = [
+                  ['Date', 'Title', 'Category', 'Paid By', 'Amount', 'Split', 'Fixed'],
+                  ...exps.map((e) => [
+                    e.date,
+                    `"${e.title.replace(/"/g, '""')}"`,
+                    e.cat,
+                    `"${nm(e.paidBy)}"`,
+                    (e.amt / 100).toFixed(2),
+                    e.split,
+                    e.fixed ? 'Yes' : 'No',
+                  ]),
+                ]
+                const a = Object.assign(document.createElement('a'), {
+                  href: URL.createObjectURL(new Blob([rows.map((r) => r.join(',')).join('\n')], { type: 'text/csv' })),
+                  download: `${trip.name.replace(/\s+/g, '_')}_expenses.csv`,
+                })
+                a.click()
+              }}
+            >
+              Export CSV
+            </button>
             {admin && (
               <>
                 <button onClick={() => updateDoc(D('trips/' + code), { closed: !trip.closed })}>
@@ -345,132 +856,306 @@ export default function App() {
             )}
           </div>
         </div>
-        <h2>{trip.closed ? 'Final' : 'Live'} balances</h2>
-        <div className="c"><table><thead><tr><th>Person</th><th>Paid</th><th>Consumed</th><th>Net</th></tr></thead><tbody>
-          {members.map((m) => { const x = b[m.id], n = x.paid - x.cons; return <tr key={m.id}><td>{m.name}</td><td>{fmt(x.paid)}</td><td>{fmt(x.cons)}</td><td className={n > 0 ? 'ok' : n < 0 ? 'bad' : ''}>{n > 0 ? '+' : ''}{fmt(n)}</td></tr> })}
-        </tbody></table><div className="mu">+ is owed to them, − means they owe.</div></div>
-        <h2>Settlement plan</h2>
-        {pl.length ? <>{pl.map((p, i) => <div className="c r sp" key={i}><span><b>{nm(p.f)}</b> pays <b>{nm(p.t)}</b></span><b>{fmt(p.a)}</b></div>)}
-          <div className="mu">{pl.length} payment{pl.length > 1 ? 's' : ''} settle everything.</div></> : <div className="c mu">All settled — nothing to pay.</div>}
-        <h2>By category</h2><div className="c"><Bars rows={grp((e) => e.cat).sort((x, y) => y[1] - x[1])} /></div>
-        <h2>Day-wise spend</h2><div className="c"><Bars rows={grp((e) => e.date).sort().map((x) => ['Day ' + dayN(x[0]) + ' · ' + x[0].slice(5), x[1]])} /></div>
+
+        <div className="grid2">
+          <div>
+            <h2>Spend breakdown</h2>
+            <div className="c">
+              {tot > 0 ? (
+                <Donut rows={grp((e) => e.cat).sort((x, y) => y[1] - x[1])} tot={tot} fmt={fmt} />
+              ) : (
+                <div className="mu">No expenses yet.</div>
+              )}
+            </div>
+          </div>
+          <div>
+            <h2>Spending by day</h2>
+            <div className="c">
+              {tot > 0 ? (
+                <DayChart rows={grp((e) => e.date).sort((x, y) => x[0].localeCompare(y[0]))} fmt={fmt} />
+              ) : (
+                <div className="mu">No expenses yet.</div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <h2>{trip.closed ? 'Final' : 'Live'} Paid vs. Share</h2>
+        <div className="grid2">
+          {members.map((m) => {
+            const x = b[m.id] || { paid: 0, cons: 0 }, n = x.paid - x.cons
+            return (
+              <div className="c" key={m.id}>
+                <div className="r sp">
+                  <b>{m.name}</b>
+                  <b className={n >= 0 ? 'ok' : 'bad'}>
+                    {n >= 0 ? '+' : ''}
+                    {fmt(n)}
+                  </b>
+                </div>
+                <div className="r sp mu" style={{ marginTop: 8 }}>
+                  <span>Paid</span>
+                  <span>{fmt(x.paid)}</span>
+                </div>
+                <div className="track">
+                  <div className="fill okbg" style={{ width: `${(x.paid / maxVal) * 100}%` }} />
+                </div>
+                <div className="r sp mu" style={{ marginTop: 6 }}>
+                  <span>Share</span>
+                  <span>{fmt(x.cons)}</span>
+                </div>
+                <div className="track">
+                  <div className="fill shbg" style={{ width: `${(x.cons / maxVal) * 100}%` }} />
+                </div>
+              </div>
+            )
+          })}
+        </div>
+
+        <h2>Settlement plan ({pl.length} minimized transfers)</h2>
+        {pl.length ? (
+          pl.map((p, i) => (
+            <div className="c r sp" key={i}>
+              <span>
+                <b>{nm(p.f)}</b> pays <b>{nm(p.t)}</b>
+              </span>
+              <b style={{ color: 'var(--pr)' }}>{fmt(p.a)}</b>
+            </div>
+          ))
+        ) : (
+          <div className="c mu">All settled — nothing to pay.</div>
+        )}
       </>
     )
   }
 
-  /* ----- shell ----- */
+  /* ----- shell & landing gate ----- */
   let body
-  if (authErr) body = <div className="c bad">Sign-in failed: {authErr}. Enable Anonymous auth in Firebase.</div>
-  else if (!uid) body = <div className="ld">Loading…</div>
-  else if (!code) {
+  if (user === undefined) {
+    body = <div className="ld">Loading…</div>
+  } else if (!user) {
+    body = (
+      <div className="hero">
+        <div className="pill">✨ Collaborative Group Trip Planner</div>
+        <h1>Plan multi-stop trips together. Settle in one tap.</h1>
+        <p className="mu" style={{ maxWidth: 480, margin: '0 auto 20px', fontSize: 15 }}>
+          Build shared routes with live maps, split costs fairly when friends join late or leave early, and simplify final settlements automatically.
+        </p>
+        <div className="c" style={{ maxWidth: 460, margin: '0 auto', padding: 18 }}>
+          <div className="r" style={{ justifyContent: 'center' }}>
+            <button
+              style={{ flex: 1 }}
+              onClick={() => {
+                setAuthErr('')
+                signInGoogle().catch((e) => setAuthErr(e.message))
+              }}
+            >
+              Continue with Google
+            </button>
+            <button
+              className="g"
+              style={{ flex: 1 }}
+              onClick={() => {
+                setAuthErr('')
+                getUid().catch((e) => setAuthErr(e.message))
+              }}
+            >
+              Continue as Guest
+            </button>
+          </div>
+          <div style={{ marginTop: 14, textAlign: 'center' }}>
+            <button className="g s" disabled={busy} onClick={demo}>
+              {busy ? 'Creating demo…' : '🧭 Evaluator Demo: Sample Rajasthan Trip →'}
+            </button>
+          </div>
+          {authErr && (
+            <div className="bad" style={{ marginTop: 10, fontSize: 13 }}>
+              {authErr}
+            </div>
+          )}
+        </div>
+      </div>
+    )
+  } else if (!code) {
     const l = store('ts') || []
     body = (
       <>
-        <h1>🧭 TripSplit</h1><p className="mu">Plan a route, share costs fairly, settle with the fewest payments.</p>
-        <div className="r">
+        <div className="r sp">
+          <div>
+            <h1>🧭 TripSplit</h1>
+            <p className="mu">
+              Signed in as <b>{user.displayName || user.email || 'Guest'}</b>
+            </p>
+          </div>
+          <button
+            className="g s"
+            onClick={() => {
+              logOut()
+              setCode(null)
+            }}
+          >
+            Sign out
+          </button>
+        </div>
+        <div className="r" style={{ margin: '12px 0' }}>
           <button onClick={() => setModal(<NewTrip />)}>＋ New trip</button>
-          <button className="g" onClick={() => setModal(<JoinTrip />)}>Join with code</button>
-          <button className="g" disabled={busy} onClick={demo}>{busy ? 'Creating demo…' : 'Load demo trip'}</button>
+          <button className="g" onClick={() => setModal(<JoinTrip />)}>
+            Join with code
+          </button>
+          <button className="g" disabled={busy} onClick={demo}>
+            {busy ? 'Creating demo…' : 'Load demo trip'}
+          </button>
         </div>
         <h2>Your trips</h2>
-        {l.length ? l.map((x) => (
-          <div className="c r sp" key={x.c}>
-            <b>{x.n || x.c}</b>
-            <span className="r">
-              <button className="s" onClick={() => open(x.c)}>Open {x.c}</button>
-              <button className="g s" title="Remove from list" onClick={() => {
-                const next = l.filter((t) => t.c !== x.c)
-                store('ts', next)
-                setCode('')
-                setTimeout(() => setCode(null), 0)
-              }}>✕</button>
-            </span>
-          </div>
-        )) : <div className="c mu">No trips yet. Create one or join with a code.</div>}
+        {l.length ? (
+          l.map((x) => (
+            <div className="c r sp" key={x.c}>
+              <b>{x.n || x.c}</b>
+              <span className="r">
+                <button className="s" onClick={() => open(x.c)}>
+                  Open {x.c}
+                </button>
+                <button
+                  className="g s"
+                  title="Remove from list"
+                  onClick={() => {
+                    const next = l.filter((t) => t.c !== x.c)
+                    store('ts', next)
+                    setCode('')
+                    setTimeout(() => setCode(null), 0)
+                  }}
+                >
+                  ✕
+                </button>
+              </span>
+            </div>
+          ))
+        ) : (
+          <div className="c mu">No trips yet. Create one, join with a code, or load the demo trip.</div>
+        )}
       </>
     )
-  } else if (T.err) body = <><div className="c bad">{T.err}</div><button className="g" onClick={() => setCode(null)}>← Back</button></>
-  else if (!T.ready || !trip) body = <div className="ld">Loading trip…</div>
-  else {
-    const tabs = [['route', '🗺️ Route'], ['exp', '💸 Expenses'], ['ppl', '👥 People'], ['set', '⚖️ Settle']]
+  } else if (T.err) {
+    body = (
+      <>
+        <div className="c bad">{T.err}</div>
+        <button className="g" onClick={() => setCode(null)}>
+          ← Back
+        </button>
+      </>
+    )
+  } else if (!T.ready || !trip) {
+    body = <div className="ld">Loading trip…</div>
+  } else {
+    const tabs = [
+      ['route', '🗺️ Route'],
+      ['exp', '💸 Expenses'],
+      ['ppl', '👥 People'],
+      ['set', '📊 Insights & Settle'],
+    ]
     body = (
       <>
         <div className="r sp">
-          <button className="g s" onClick={() => setCode(null)}>←</button>
+          <button className="g s" onClick={() => setCode(null)}>
+            ← Trips
+          </button>
           <span className="r">
-            <span className="mu">Join code <b style={{ color: 'var(--pr)', letterSpacing: 2 }}>{code}</b></span>
-            <button className="g s" onClick={(ev) => {
-              navigator.clipboard?.writeText(`${window.location.origin}?join=${code}`)
-              const b = ev.currentTarget; b.textContent = 'Copied!'; setTimeout(() => (b.textContent = 'Copy link'), 1500)
-            }}>Copy link</button>
+            <span className="mu">
+              Join code <b style={{ color: 'var(--pr)', letterSpacing: 2 }}>{code}</b>
+            </span>
+            <button
+              className="g s"
+              onClick={(ev) => {
+                const url = `${window.location.origin}${window.location.pathname}?join=${code}`
+                navigator.clipboard?.writeText(url)
+                const b = ev.currentTarget
+                b.textContent = 'Copied!'
+                setTimeout(() => (b.textContent = 'Copy link'), 1500)
+              }}
+            >
+              Copy link
+            </button>
           </span>
         </div>
-        <h1>{trip.name}{trip.closed && <span className="tag">closed</span>}</h1>
-        <div className="mu">{trip.origin} → {trip.dest} · {trip.start} to {trip.end} · {trip.cur}</div>
-        <div className="tabs">{tabs.map(([k, v]) => <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{v}</button>)}</div>
-        {tab === 'route' ? <Route /> : tab === 'exp' ? <Expenses /> : tab === 'ppl' ? <People /> : <Settle />}
+        <h1>
+          {trip.name} {trip.closed && <span className="tag">FINALISED</span>}
+        </h1>
+        <div className="mu">
+          {trip.origin} → {trip.dest} · {trip.start} to {trip.end} · {cur}
+        </div>
+        <div className="tabs">
+          {tabs.map(([k, x]) => (
+            <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>
+              {x}
+            </button>
+          ))}
+        </div>
+        {tab === 'route' ? <Route /> : tab === 'exp' ? <Exps /> : tab === 'ppl' ? <People /> : <Settle />}
       </>
     )
   }
-  return <><style>{CSS}</style><div id="app">{body}</div>{modal}</>
+
+  return (
+    <div id="app">
+      <style>{CSS}</style>
+      {body}
+      {modal}
+    </div>
+  )
 }
 
 const CSS = `
-:root{--bg:#f6f6fb;--cd:#fff;--tx:#1a1a2e;--mu:#6b6b80;--pr:#ff8a2b;--nv:#1a1163;--bd:#e3e3ee;--ok:#16a34a;--bad:#dc2626;color-scheme:light dark}
-@media(prefers-color-scheme:dark){:root{--bg:#0e0e1a;--cd:#1a1a2e;--tx:#f0f0f8;--mu:#9a9ab0;--bd:#2c2c44;--nv:#b3adff}}
+:root{--bg:#f6f6fb;--cd:#fff;--tx:#1a1a2e;--mu:#6b6b80;--pr:#ff7a59;--nv:#1a1163;--bd:#e3e3ee;--ok:#16a34a;--bad:#dc2626;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#0c0d10;--cd:#16181d;--tx:#f3f4f6;--mu:#9ca3af;--bd:#262932;--nv:#ff7a59}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-#app{max-width:720px;margin:0 auto;padding:12px 14px 90px}
-h1{font-size:22px;margin:6px 0;color:var(--nv);animation:fadeIn .25s ease-out}
-h2{font-size:16px;margin:16px 0 8px;color:var(--nv);animation:fadeIn .3s ease-out}
+#app{max-width:960px;margin:0 auto;padding:16px 18px 90px}
+h1{font-size:24px;margin:6px 0;color:var(--tx)}
+h2{font-size:16px;margin:18px 0 8px;color:var(--tx)}
 
-.c{background:var(--cd);border:1px solid var(--bd);border-radius:12px;padding:12px;margin:8px 0;animation:slideUp .28s cubic-bezier(.16,1,.3,1) both;transition:transform .18s ease,box-shadow .18s ease,border-color .18s ease}
-.c:hover{transform:translateY(-2px);box-shadow:0 6px 18px rgba(0,0,0,.06);border-color:color-mix(in srgb,var(--pr) 40%,var(--bd))}
-.c:nth-child(2){animation-delay:.03s}.c:nth-child(3){animation-delay:.06s}.c:nth-child(4){animation-delay:.09s}.c:nth-child(5){animation-delay:.12s}
+.hero{text-align:center;padding:56px 12px 24px;animation:fadeIn .35s ease}
+.hero h1{font-size:34px;max-width:560px;margin:14px auto;line-height:1.15}
+.pill{display:inline-block;padding:5px 12px;border-radius:99px;background:color-mix(in srgb,var(--pr) 15%,transparent);color:var(--pr);font-size:13px;font-weight:600}
 
+.grid2{display:grid;grid-template-columns:1fr;gap:14px}
+@media(min-width:740px){.grid2{grid-template-columns:1fr 1fr}}
+
+.c{background:var(--cd);border:1px solid var(--bd);border-radius:14px;padding:14px;margin:8px 0;animation:slideUp .25s ease both;transition:transform .16s ease,border-color .16s ease}
+.c:hover{border-color:color-mix(in srgb,var(--pr) 45%,var(--bd))}
 .r{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.sp{justify-content:space-between}
 .mu{color:var(--mu);font-size:13px}.ok{color:var(--ok)}.bad{color:var(--bad)}
 
-button{background:var(--pr);color:#fff;border:0;border-radius:9px;padding:9px 14px;font:inherit;font-weight:600;cursor:pointer;transition:transform .12s ease,opacity .15s ease,box-shadow .15s ease,background-color .15s ease}
-button:hover:not(:disabled){transform:translateY(-1px);box-shadow:0 4px 12px rgba(255,138,43,.3)}
-button:active:not(:disabled){transform:scale(.96)}
-button:disabled{opacity:.5;cursor:not-allowed}
-button.g{background:transparent;color:var(--nv);border:1px solid var(--bd)}
-button.g:hover:not(:disabled){background:color-mix(in srgb,var(--nv) 6%,transparent);box-shadow:none}
-button.s{padding:4px 9px;font-size:13px}
+.pin{display:inline-block;width:22px;height:22px;line-height:22px;text-align:center;border-radius:50%;background:var(--pr);color:#fff;font-size:12px;font-weight:700;margin-right:8px}
+.track{height:7px;background:var(--bd);border-radius:99px;overflow:hidden;margin-top:4px}
+.fill{height:100%;border-radius:99px;transition:width .4s ease}
+.okbg{background:#2dd4bf}.shbg{background:#818cf8}
 
-input,select,textarea{width:100%;padding:9px;border:1px solid var(--bd);border-radius:8px;background:var(--cd);color:var(--tx);font:inherit;transition:border-color .15s ease,box-shadow .15s ease}
-input:focus,select:focus,textarea:focus{outline:none;border-color:var(--pr);box-shadow:0 0 0 3px rgba(255,138,43,.18)}
+button{background:var(--pr);color:#fff;border:0;border-radius:9px;padding:9px 14px;font:inherit;font-weight:600;cursor:pointer;transition:transform .12s ease,opacity .15s ease}
+button:hover:not(:disabled){opacity:.92;transform:translateY(-1px)}
+button:active:not(:disabled){transform:scale(.97)}
+button:disabled{opacity:.5;cursor:not-allowed}
+button.g{background:transparent;color:var(--tx);border:1px solid var(--bd)}
+button.g:hover:not(:disabled){background:color-mix(in srgb,var(--tx) 6%,transparent)}
+button.s{padding:5px 10px;font-size:13px}
+
+input,select,textarea{width:100%;padding:9px;border:1px solid var(--bd);border-radius:8px;background:var(--cd);color:var(--tx);font:inherit}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--pr)}
 label{display:block;font-size:13px;color:var(--mu);margin:8px 0 3px}
 
-.tabs{position:sticky;top:0;background:var(--bg);display:flex;gap:6px;padding:8px 0;z-index:5;overflow-x:auto}
+.tabs{position:sticky;top:0;background:var(--bg);display:flex;gap:6px;padding:10px 0;z-index:5;overflow-x:auto}
 .tabs button{background:var(--cd);color:var(--tx);border:1px solid var(--bd);white-space:nowrap}
-.tabs button.on{background:var(--nv);color:var(--bg);border-color:var(--nv);box-shadow:0 3px 10px rgba(26,17,99,.2)}
+.tabs button.on{background:var(--pr);color:#fff;border-color:var(--pr)}
 
-.leg{display:flex;gap:8px;align-items:center;padding:4px 14px;border-left:3px dashed var(--pr);margin-left:18px;animation:fadeIn .3s ease}
+.leg{display:flex;gap:8px;align-items:center;padding:4px 14px;border-left:3px dashed var(--pr);margin-left:18px}
 .leg select{width:auto}
-.tag{font-size:11px;background:var(--bd);border-radius:6px;padding:1px 6px;margin-left:4px;display:inline-block;transition:transform .15s ease}
-.tag:hover{transform:scale(1.06)}
+.tag{font-size:11px;background:var(--bd);border-radius:6px;padding:2px 7px;margin-left:6px}
 
-.mb{position:fixed;inset:0;background:rgba(0,0,0,.55);backdrop-filter:blur(3px);display:flex;align-items:flex-end;justify-content:center;z-index:20;animation:fadeIn .18s ease-out}
-.mc{background:var(--cd);width:100%;max-width:560px;max-height:92vh;overflow:auto;border-radius:16px 16px 0 0;padding:16px;animation:sheetUp .26s cubic-bezier(.16,1,.3,1)}
-@media(min-width:600px){.mb{align-items:center}.mc{border-radius:16px;animation:popIn .22s cubic-bezier(.16,1,.3,1)}}
+.mb{position:fixed;inset:0;background:rgba(0,0,0,.6);backdrop-filter:blur(3px);display:flex;align-items:flex-end;justify-content:center;z-index:999}
+.mc{background:var(--cd);width:100%;max-width:560px;max-height:92vh;overflow:auto;border-radius:16px 16px 0 0;padding:16px;animation:slideUp .22s ease}
+@media(min-width:600px){.mb{align-items:center}.mc{border-radius:16px}}
 .mc .r{margin-top:12px}
-
-.bar{height:10px;background:linear-gradient(90deg,var(--pr),#ffb36b);border-radius:5px;min-width:2px;transform-origin:left;animation:growBar .55s cubic-bezier(.16,1,.3,1) both}
-.pp{display:flex;gap:8px;align-items:center;margin:4px 0;padding:3px 0;transition:opacity .15s ease}.pp input[type=checkbox]{width:auto}
-
-table{width:100%;border-collapse:collapse}
-td,th{padding:6px 4px;text-align:right;border-bottom:1px solid var(--bd);transition:background-color .15s ease}
-tbody tr:hover td{background:color-mix(in srgb,var(--pr) 5%,transparent)}
-td:first-child,th:first-child{text-align:left}
-
-.ld{text-align:center;padding:40px;color:var(--mu);animation:pulse 1.4s ease-in-out infinite}
-
+.pp{display:flex;gap:8px;align-items:center;margin:4px 0}.pp input[type=checkbox]{width:auto}
+.ld{text-align:center;padding:60px;color:var(--mu)}
 @keyframes fadeIn{from{opacity:0}to{opacity:1}}
 @keyframes slideUp{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
-@keyframes sheetUp{from{opacity:0;transform:translateY(36px)}to{opacity:1;transform:translateY(0)}}
-@keyframes popIn{from{opacity:0;transform:scale(.95) translateY(8px)}to{opacity:1;transform:scale(1) translateY(0)}}
-@keyframes growBar{from{transform:scaleX(0)}to{transform:scaleX(1)}}
-@keyframes pulse{0%,100%{opacity:.45}50%{opacity:1}}
 `

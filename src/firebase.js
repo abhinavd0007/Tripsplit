@@ -1,6 +1,13 @@
 import { initializeApp } from 'firebase/app'
+import {
+  getAuth,
+  signInAnonymously,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signOut,
+  onAuthStateChanged,
+} from 'firebase/auth'
 import { getFirestore } from 'firebase/firestore'
-import { getAuth, signInAnonymously, onAuthStateChanged } from 'firebase/auth'
 
 const app = initializeApp({
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
@@ -8,14 +15,13 @@ const app = initializeApp({
   projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
   appId: import.meta.env.VITE_FIREBASE_APP_ID,
 })
-export const db = getFirestore(app)
-const auth = getAuth(app)
 
-// Resolves with a stable anonymous user id.
+export const auth = getAuth(app)
+export const db = getFirestore(app)
 export const getUid = () =>
-  new Promise((res, rej) => {
-    const off = onAuthStateChanged(auth, (u) => {
-      if (u) { off(); res(u.uid) }
-      else signInAnonymously(auth).catch((e) => { off(); rej(e) })
-    })
-  })
+  auth.currentUser
+    ? Promise.resolve(auth.currentUser.uid)
+    : signInAnonymously(auth).then((r) => r.user.uid)
+export const signInGoogle = () => signInWithPopup(auth, new GoogleAuthProvider())
+export const logOut = () => signOut(auth)
+export { onAuthStateChanged }
