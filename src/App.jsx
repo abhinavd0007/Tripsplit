@@ -1502,7 +1502,7 @@ label{display:block;font-size:13px;color:var(--mu);margin:8px 0 3px}
 .leg select{width:auto}
 .tag{font-size:11px;background:var(--bd);border-radius:6px;padding:2px 7px;margin-left:6px}
 
-.mb{position:fixed;inset:0;background:rgba(0,0,0,.6);backdrop-filter:blur(3px);display:flex;align-items:flex-end;justify-content:center;z-index:999}
+.mb{position:fixed;inset:0;background:rgba(0,0,0,.6);backdrop-filter:blur(3px);display:flex;align-items:flex-end;justify-content:center;z-index:2000}
 .mc{background:var(--cd);width:100%;max-width:560px;max-height:92vh;overflow:auto;border-radius:16px 16px 0 0;padding:16px;animation:slideUp .22s ease}
 @media(min-width:600px){.mb{align-items:center}.mc{border-radius:16px}}
 .mc .r{margin-top:12px}
