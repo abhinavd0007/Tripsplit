@@ -34,29 +34,36 @@ service cloud.firestore {
       );
       allow delete: if isAdmin(tripId);
 
-      // Maps auth.uid -> memberId so claiming an unclaimed profile never breaks expense IDs
+      // auth.uid -> memberId. The target member doc must already belong to the caller,
+      // so nobody can map themselves onto the admin's member id.
       match /uids/{uid} {
         allow read: if signedIn();
-        allow create: if signedIn() && uid == request.auth.uid;
+        allow create: if signedIn() && uid == request.auth.uid &&
+          getAfter(/databases/$(database)/documents/trips/$(tripId)/members/$(request.resource.data.memberId)).data.uid == request.auth.uid;
         allow delete: if isAdmin(tripId);
       }
 
       match /members/{memberId} {
         allow read: if signedIn();
         allow create: if signedIn() && (
-          // Trip creator bootstrapping initial members in batch
+          // trip creator bootstrapping initial members in the creation batch
           getAfter(/databases/$(database)/documents/trips/$(tripId)).data.createdBy == request.auth.uid ||
-          // Admin adding an unclaimed member
+          // admin adding an unclaimed member
           (isAdmin(tripId) && request.resource.data.uid == null && request.resource.data.role == 'member') ||
-          // New user joining themselves (strictly as 'member')
+          // new user joining themselves, strictly as 'member'
           (memberId == request.auth.uid && request.resource.data.uid == request.auth.uid && request.resource.data.role == 'member')
         );
         allow update: if isAdmin(tripId) || (
-          // Claiming an unclaimed member slot: can ONLY set uid to self
+          // claiming an unclaimed profile: may only set uid (and optionally upi)
           signedIn() &&
           resource.data.uid == null &&
           request.resource.data.uid == request.auth.uid &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['uid'])
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['uid', 'upi'])
+        ) || (
+          // a member editing their own UPI id
+          isMember(tripId) &&
+          resource.data.uid == request.auth.uid &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['upi'])
         );
         allow delete: if isAdmin(tripId);
       }
@@ -70,10 +77,14 @@ service cloud.firestore {
 
       match /expenses/{expenseId} {
         allow read: if isMember(tripId);
-        allow create: if isMemberAfter(tripId) && getAfter(/databases/$(database)/documents/trips/$(tripId)).data.closed == false;
-        allow update: if isMember(tripId) && isOpen(tripId) && (
-          isAdmin(tripId) || resource.data.paidBy == myMemberId(tripId)
-        );
+        allow create: if isMemberAfter(tripId) &&
+          getAfter(/databases/$(database)/documents/trips/$(tripId)).data.closed == false &&
+          request.resource.data.amt is int &&
+          request.resource.data.amt > 0;
+        allow update: if isMember(tripId) && isOpen(tripId) &&
+          request.resource.data.amt is int &&
+          request.resource.data.amt > 0 &&
+          (isAdmin(tripId) || resource.data.paidBy == myMemberId(tripId));
         allow delete: if isAdmin(tripId) || (
           isMember(tripId) && isOpen(tripId) && resource.data.paidBy == myMemberId(tripId)
         );

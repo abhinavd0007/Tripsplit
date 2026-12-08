@@ -53,18 +53,29 @@ async function mkTrip(id, trip, members, stops, exps, ttl = null) {
 
 async function delTrip(id, adminUid) {
   const B = 'trips/' + id
-  for (const sub of ['expenses', 'stops']) {
+  // Delete everything except the admin's own member + uids docs first; those (and the
+  // trip) go last in one atomic batch, because rules check the pre-batch state, so
+  // isAdmin() is still true for every delete in the batch.
+  const wipe = async (sub, keep = () => false) => {
     const snap = await getDocs(C(`${B}/${sub}`))
-    await Promise.all(snap.docs.map((d) => deleteDoc(D(`${B}/${sub}/${d.id}`))))
+    await Promise.all(snap.docs.filter((d) => !keep(d)).map((d) => deleteDoc(D(`${B}/${sub}/${d.id}`))))
+    return snap.docs.filter(keep)
   }
-  const mSnap = await getDocs(C(`${B}/members`))
-  const others = mSnap.docs.filter((d) => d.data().uid !== adminUid)
-  const self = mSnap.docs.filter((d) => d.data().uid === adminUid)
-  await Promise.all(others.map((d) => deleteDoc(D(`${B}/members/${d.id}`))))
-  await Promise.all(self.map((d) => deleteDoc(D(`${B}/members/${d.id}`))))
-  const uSnap = await getDocs(C(`${B}/uids`))
-  await Promise.all(uSnap.docs.map((d) => deleteDoc(D(`${B}/uids/${d.id}`))))
-  await deleteDoc(D(B))
+  await wipe('expenses')
+  await wipe('stops')
+  const mine = await wipe('members', (d) => d.data().uid === adminUid)
+  await wipe('uids', (d) => d.id === adminUid)
+  const batch = writeBatch(db)
+  mine.forEach((d) => batch.delete(D(`${B}/members/${d.id}`)))
+  batch.delete(D(`${B}/uids/${adminUid}`))
+  batch.delete(D(B))
+  await batch.commit()
+}
+
+const cleanUpi = (v) => {
+  const t = (v || '').trim()
+  if (t && !/^[\w.\-]{2,}@[A-Za-z]{2,}$/.test(t)) throw Error('UPI ID should look like name@bank')
+  return t
 }
 
 function useTrip(code) {
@@ -298,6 +309,7 @@ export default function App() {
   }
   const dayN = (d) => (trip?.start ? Math.round((new Date(d) - new Date(trip.start)) / 864e5) + 1 : '')
   const col = (n) => 'trips/' + code + '/' + n
+  const ttlExtra = trip?.expiresAt ? { expiresAt: trip.expiresAt } : {}
   const close = () => setModal(null)
   const open = (c) => {
     setCode(c)
@@ -308,14 +320,16 @@ export default function App() {
 
   /* ----- home ----- */
   const NewTrip = () => {
-    const [f, s] = useState({ n: '', o: '', d: '', st: today(), en: today(), c: 'INR', u: store('nm') || user?.displayName || '' })
+    const [f, s] = useState({ n: '', o: '', d: '', st: today(), en: today(), c: 'INR', u: store('nm') || user?.displayName || '', upi: store('upi') || '' })
     return (
       <Modal
         title="New trip"
         onClose={close}
         onSave={async () => {
           if (!f.n || !f.o || !f.d || !f.u) throw Error('Fill name, origin, destination and your name')
+          const myUpi = cleanUpi(f.upi)
           store('nm', f.u)
+          if (myUpi) store('upi', myUpi)
           const id = newCode()
           const st = (name, ord) => ({ id: rid(), d: { name, ord, mode: 'car', arr: '', dep: '', stay: '', notes: '' } })
           await mkTrip(
@@ -330,7 +344,7 @@ export default function App() {
               closed: false,
               createdBy: uid,
             },
-            [{ id: uid, d: { name: f.u, uid, role: 'admin', joined: f.st, left: null } }],
+            [{ id: uid, d: { name: f.u, uid, role: 'admin', joined: f.st, left: null, upi: myUpi } }],
             [st(f.o, 0), st(f.d, 1000)],
             []
           )
@@ -345,44 +359,102 @@ export default function App() {
         <F l="End date" t="date" v={f.en} on={(v) => s({ ...f, en: v })} />
         <F l="Base currency (ISO code)" v={f.c} on={(v) => s({ ...f, c: v })} />
         <F l="Your name" v={f.u} on={(v) => s({ ...f, u: v })} />
+        <F l="Your UPI ID (optional, to receive INR settlements)" p="name@upi" v={f.upi} on={(v) => s({ ...f, upi: v })} />
       </Modal>
     )
   }
 
   const JoinTrip = ({ fixed }) => {
-    const [f, s] = useState({ c: fixed || '', u: store('nm') || user?.displayName || '', j: today(), cl: '' })
+    const [f, s] = useState({ c: fixed || '', u: store('nm') || user?.displayName || '', j: today(), upi: store('upi') || '' })
+    const [unclaimed, setUnclaimed] = useState([])
+    const [tripTitle, setTripTitle] = useState('')
+    const [claimErr, setClaimErr] = useState('')
+    const [claiming, setClaiming] = useState(false)
+    const lookupCode = (fixed || f.c).trim().toUpperCase()
+
+    useEffect(() => {
+      if (lookupCode.length !== 6) {
+        setUnclaimed([])
+        setTripTitle('')
+        return
+      }
+      let live = true
+      Promise.all([getDoc(D('trips/' + lookupCode)), getDocs(C(`trips/${lookupCode}/members`))])
+        .then(([t, m]) => {
+          if (!live) return
+          setTripTitle(t.exists() ? t.data().name : '')
+          setUnclaimed(t.exists() ? m.docs.filter((d) => !d.data().uid).map((d) => ({ id: d.id, ...d.data() })) : [])
+        })
+        .catch(() => {})
+      return () => {
+        live = false
+      }
+    }, [lookupCode])
+
+    const finishJoin = async (claimId = null) => {
+      if (lookupCode.length !== 6) throw Error('Enter a 6-character trip code')
+      const myUpi = cleanUpi(f.upi)
+      const snap = await getDoc(D('trips/' + lookupCode))
+      if (!snap.exists()) throw Error('Trip not found')
+      const tData = snap.data()
+      const ttl = tData.expiresAt ? { expiresAt: tData.expiresAt } : {}
+      const ms = await getDocs(C(`trips/${lookupCode}/members`))
+      const ex = ms.docs.find((d) => d.id === uid || d.data().uid === uid)
+      if (!ex) {
+        if (claimId) {
+          const oldRef = D(`trips/${lookupCode}/members/${claimId}`)
+          const oldSnap = await getDoc(oldRef)
+          if (!oldSnap.exists() || oldSnap.data().uid) throw Error('That profile was already claimed')
+          // claim = set uid on the existing member doc (id never changes, so expense history stays intact)
+          await updateDoc(oldRef, { uid, ...(myUpi ? { upi: myUpi } : {}) })
+          await setDoc(D(`trips/${lookupCode}/uids/${uid}`), { memberId: claimId, ...ttl })
+        } else {
+          if (!f.u.trim()) throw Error('Enter your name')
+          store('nm', f.u.trim())
+          await setDoc(D(`trips/${lookupCode}/members/${uid}`), { name: f.u.trim(), uid, role: 'member', joined: f.j, left: null, upi: myUpi, ...ttl })
+          await setDoc(D(`trips/${lookupCode}/uids/${uid}`), { memberId: uid, ...ttl })
+        }
+      }
+      if (myUpi) store('upi', myUpi)
+      store('ts', [...(store('ts') || []).filter((x) => x.c !== lookupCode), { c: lookupCode, n: tData.name }])
+      open(lookupCode)
+    }
+
     return (
-      <Modal
-        title="Join trip"
-        onClose={close}
-        onSave={async () => {
-          const id = (fixed || f.c).trim().toUpperCase()
-          if (!id || !f.u) throw Error('Enter code and your name')
-          const snap = await getDoc(D('trips/' + id))
-          if (!snap.exists()) throw Error('Trip not found')
-          store('nm', f.u)
-          const ms = await getDocs(C(`trips/${id}/members`))
-          const ex = ms.docs.find((d) => d.id === uid || d.data().uid === uid)
-          if (!ex) {
-            if (f.cl) {
-              const oldRef = D(`trips/${id}/members/${f.cl}`)
-              const oldSnap = await getDoc(oldRef)
-              if (!oldSnap.exists() || oldSnap.data().uid) throw Error('Invalid or already claimed member ID')
-              await updateDoc(oldRef, { uid })
-              await setDoc(D(`trips/${id}/uids/${uid}`), { memberId: f.cl })
-            } else {
-              await setDoc(D(`trips/${id}/members/${uid}`), { name: f.u, uid, role: 'member', joined: f.j, left: null })
-              await setDoc(D(`trips/${id}/uids/${uid}`), { memberId: uid })
-            }
-          }
-          store('ts', [...(store('ts') || []).filter((x) => x.c !== id), { c: id, n: snap.data().name }])
-          open(id)
-        }}
-      >
-        {!fixed && <F l="Trip code" v={f.c} on={(v) => s({ ...f, c: v })} />}
-        <F l="Your name" v={f.u} on={(v) => s({ ...f, u: v })} />
+      <Modal title={tripTitle ? `Join ${tripTitle}` : 'Join trip'} onClose={close} onSave={() => finishJoin(null)}>
+        {!fixed && <F l="Trip code" p="6-letter code" v={f.c} on={(v) => s({ ...f, c: v })} />}
+        {unclaimed.length > 0 && (
+          <div className="c" style={{ marginTop: 10 }}>
+            <div className="mu" style={{ marginBottom: 8 }}>Already added by the organizer? Tap your name:</div>
+            <div className="r">
+              {unclaimed.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  className="s"
+                  disabled={claiming}
+                  onClick={async () => {
+                    setClaimErr('')
+                    setClaiming(true)
+                    try {
+                      await finishJoin(m.id)
+                      close()
+                    } catch (e) {
+                      setClaimErr(e.message || 'Could not claim profile')
+                    }
+                    setClaiming(false)
+                  }}
+                >
+                  I'm {m.name}
+                </button>
+              ))}
+            </div>
+            {claimErr && <div className="bad" style={{ marginTop: 8 }}>{claimErr}</div>}
+          </div>
+        )}
+        <F l={unclaimed.length ? 'Or join as a new member — your name' : 'Your name'} v={f.u} on={(v) => s({ ...f, u: v })} />
         <F l="Joined on" t="date" v={f.j} on={(v) => s({ ...f, j: v })} />
-        <F l="Or claim existing member ID (optional)" v={f.cl} on={(v) => s({ ...f, cl: v })} />
+        <F l="Your UPI ID (optional, to receive INR settlements)" p="name@upi" v={f.upi} on={(v) => s({ ...f, upi: v })} />
       </Modal>
     )
   }
@@ -394,9 +466,9 @@ export default function App() {
       const currentUid = await getUid()
       const u = store('nm') || user?.displayName || 'Aman'
       const id = newCode()
-      const mem = (name, joined, role = 'member', id2 = rid()) => ({ id: id2, d: { name, uid: null, role, joined, left: null } })
-      const am = { id: currentUid, d: { name: u, uid: currentUid, role: 'admin', joined: '2026-12-01', left: null } }
-      const R = mem('Riya', '2026-12-01'), K = mem('Karan', '2026-12-01'), N = mem('Neha', '2026-12-04')
+      const mem = (name, joined, upi = '', role = 'member', id2 = rid()) => ({ id: id2, d: { name, uid: null, role, joined, left: null, upi } })
+      const am = { id: currentUid, d: { name: u, uid: currentUid, role: 'admin', joined: '2026-12-01', left: null, upi: '' } }
+      const R = mem('Riya', '2026-12-01', 'riya@demo'), K = mem('Karan', '2026-12-01', 'karan@demo'), N = mem('Neha', '2026-12-04')  // '@demo' is not a real UPI handle, so demo links can never pay a stranger
       const P = ['Delhi', 'Jaipur', 'Ajmer', 'Pushkar', 'Udaipur'], md = ['train', 'car', 'car', 'bus', 'car']
       const st = P.map((n, i) => ({ id: rid(), d: { name: n, ord: i * 100, mode: md[i], arr: '', dep: '', stay: '', notes: '' } }))
       const x = (title, a, cat, d, p, w, fixed) => ({
@@ -448,7 +520,7 @@ export default function App() {
           if (!f.name) throw Error('Enter stop name')
           x
             ? await updateDoc(D(col('stops/' + x.id)), { name: f.name, arr: f.arr, dep: f.dep, stay: f.stay, notes: f.notes })
-            : await setDoc(D(col('stops/' + rid())), f)
+            : await setDoc(D(col('stops/' + rid())), { ...f, ...ttlExtra })
         }}
       >
         <F l="Place / city" v={f.name} on={(v) => s({ ...f, name: v })} />
@@ -618,7 +690,7 @@ export default function App() {
             people: f.split === 'equal' ? f.people : Object.keys(ex),
             exact: f.split === 'exact' ? ex : {},
           }
-          x ? await updateDoc(D(col('expenses/' + x.id)), d) : await setDoc(D(col('expenses/' + rid())), d)
+          x ? await updateDoc(D(col('expenses/' + x.id)), d) : await setDoc(D(col('expenses/' + rid())), { ...d, ...ttlExtra })
         }}
       >
         <F l="Title" v={f.title} on={(v) => s({ ...f, title: v })} />
@@ -826,18 +898,36 @@ export default function App() {
 
   /* ----- people ----- */
   const AddM = () => {
-    const [f, s] = useState({ n: '', j: trip.start || today() })
+    const [f, s] = useState({ n: '', j: trip.start || today(), upi: '' })
     return (
       <Modal
         title="Add member"
         onClose={close}
         onSave={async () => {
           if (!f.n) throw Error('Enter name')
-          await setDoc(D(col('members/' + rid())), { name: f.n, uid: null, role: 'member', joined: f.j, left: null })
+          await setDoc(D(col('members/' + rid())), { name: f.n, uid: null, role: 'member', joined: f.j, left: null, upi: cleanUpi(f.upi), ...ttlExtra })
         }}
       >
         <F l="Name" v={f.n} on={(v) => s({ ...f, n: v })} />
         <F l="Joined date" t="date" v={f.j} on={(v) => s({ ...f, j: v })} />
+        <F l="UPI ID (optional)" p="name@upi" v={f.upi} on={(v) => s({ ...f, upi: v })} />
+      </Modal>
+    )
+  }
+
+  const UpiM = ({ member }) => {
+    const [u, setU] = useState(member.upi || '')
+    return (
+      <Modal
+        title={`UPI ID for ${member.name}`}
+        onClose={close}
+        onSave={async () => {
+          const val = cleanUpi(u)
+          await updateDoc(D(col('members/' + member.id)), { upi: val })
+          if (member.uid === uid) store('upi', val)
+        }}
+      >
+        <F l="UPI ID (e.g. name@okicici)" p="name@upi" v={u} on={setU} />
       </Modal>
     )
   }
@@ -867,14 +957,21 @@ export default function App() {
           <div>
             <b>{m.name}</b> <span className="tag">{m.role}</span>
             {(m.id === uid || m.uid === uid) && <span className="tag">you</span>}
-            {!m.uid && <span className="tag">unclaimed · id:{m.id}</span>}
+            {!m.uid && <span className="tag">unclaimed</span>}
+            {m.upi && <span className="tag">UPI: {m.upi}</span>}
             <div className="mu">
               Joined {m.joined}
               {m.left ? ` · Left ${m.left}` : ' · Active'}
             </div>
           </div>
-          {admin && m.id !== uid && m.uid !== uid && (
-            <div className="r">
+          <div className="r">
+            {(m.uid === uid || admin) && (
+              <button className="g s" onClick={() => setModal(<UpiM member={m} />)}>
+                {m.upi ? 'Edit UPI' : '＋ Add UPI'}
+              </button>
+            )}
+            {admin && m.id !== uid && m.uid !== uid && (
+              <>
               <button
                 className="g s"
                 onClick={() => updateDoc(D(col('members/' + m.id)), { role: m.role === 'admin' ? 'member' : 'admin' })}
@@ -884,8 +981,9 @@ export default function App() {
               <button className="g s" onClick={() => updateDoc(D(col('members/' + m.id)), { left: m.left ? null : today() })}>
                 {m.left ? 'Re-activate' : 'Mark left'}
               </button>
-            </div>
-          )}
+              </>
+            )}
+          </div>
         </div>
       ))}
     </>
@@ -1109,7 +1207,9 @@ export default function App() {
           pl.map((p, i) => {
             const key = `${p.f}_${p.t}`
             const done = !!paidTransfers[key]
-            const upiUrl = `upi://pay?pn=${encodeURIComponent(nm(p.t))}&am=${(p.a / 100).toFixed(2)}&cu=${cur}&tn=${encodeURIComponent(trip.name + ' TripSplit')}`
+            const payee = members.find((m) => m.id === p.t)
+            const upiId = payee?.upi?.trim()
+            const upiUrl = upiId && cur === 'INR' && `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(nm(p.t))}&am=${(p.a / 100).toFixed(2)}&cu=${cur}&tn=${encodeURIComponent(trip.name + ' TripSplit')}`
             return (
               <div className="c r sp" key={i} style={{ opacity: done ? 0.55 : 1 }}>
                 <span>
@@ -1120,7 +1220,20 @@ export default function App() {
                 </span>
                 <div className="r">
                   <b style={{ color: 'var(--pr)' }}>{fmt(p.a)}</b>
-                  {cur === 'INR' && !done && (
+                  {!done && !upiUrl && (
+                    <button
+                      className="g s"
+                      onClick={(ev) => {
+                        navigator.clipboard?.writeText((p.a / 100).toFixed(2))
+                        const btn = ev.currentTarget
+                        btn.textContent = 'Copied!'
+                        setTimeout(() => (btn.textContent = 'Copy amount'), 1400)
+                      }}
+                    >
+                      Copy amount
+                    </button>
+                  )}
+                  {upiUrl && !done && (
                     <a
                       href={upiUrl}
                       style={{
