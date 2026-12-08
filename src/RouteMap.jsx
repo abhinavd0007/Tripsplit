@@ -47,8 +47,9 @@ export default function RouteMap({ stops }) {
   useEffect(() => {
     if (!el.current || mapRef.current) return
     const m = L.map(el.current, { zoomControl: true }).setView([26.5, 76.5], 5)
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-      attribution: '&copy; OpenStreetMap &copy; CARTO',
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '&copy; OpenStreetMap contributors',
+      maxZoom: 18,
     }).addTo(m)
     mapRef.current = m
     layerRef.current = L.layerGroup().addTo(m)

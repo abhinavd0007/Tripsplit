@@ -648,43 +648,139 @@ export default function App() {
     )
   }
 
+  const CAT_META = {
+    stay: ['🏨', '#818cf8'],
+    food: ['🍽️', '#ff7a59'],
+    transport: ['🚕', '#2dd4bf'],
+    activities: ['🎟️', '#f59e0b'],
+    shopping: ['🛍️', '#f472b6'],
+    other: ['🧾', '#94a3b8'],
+  }
+
   const Exps = () => {
     const [cf, sc] = useState('all')
     const list = exps.filter((e) => (cf === 'all' ? true : cf === 'fixed' ? e.fixed : e.cat === cf))
+    const tot = exps.reduce((s, e) => s + e.amt, 0)
+    const shownTot = list.reduce((s, e) => s + e.amt, 0)
+    const catTotals = CATS.map((c) => [c, exps.filter((e) => e.cat === c).reduce((s, e) => s + e.amt, 0)]).filter((x) => x[1] > 0)
+
     return (
       <>
         <div className="r sp">
           <h2>Expenses ({list.length})</h2>
           {!trip.closed && <button onClick={() => setModal(<ExpM />)}>＋ Add expense</button>}
         </div>
-        <div className="r" style={{ marginBottom: 4 }}>
+
+        {tot > 0 && (
+          <div className="c">
+            <div className="r sp" style={{ marginBottom: 10 }}>
+              <div>
+                <div className="mu">{cf === 'all' ? 'Total logged spend' : `Filtered (${cf})`}</div>
+                <b style={{ fontSize: 22 }}>{fmt(shownTot)}</b>
+              </div>
+              <div className="r" style={{ gap: 6 }}>
+                {members.map((m, idx) => {
+                  const paid = exps.filter((e) => e.paidBy === m.id).reduce((s, e) => s + e.amt, 0)
+                  return (
+                    <div key={m.id} className="chip">
+                      <span className="av" style={{ background: COL_PALETTE[idx % COL_PALETTE.length] }}>
+                        {m.name[0]?.toUpperCase()}
+                      </span>
+                      <span>
+                        <b>{m.name}</b> <span className="mu">{fmt(paid)}</span>
+                      </span>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+            <div style={{ display: 'flex', height: 8, borderRadius: 99, overflow: 'hidden', gap: 2, background: 'var(--bd)' }}>
+              {catTotals.map(([c, v]) => (
+                <div
+                  key={c}
+                  title={`${c}: ${fmt(v)}`}
+                  style={{ width: `${(v / tot) * 100}%`, background: CAT_META[c]?.[1] || 'var(--pr)', transition: 'width .4s ease' }}
+                />
+              ))}
+            </div>
+            <div className="r" style={{ marginTop: 8, gap: 12 }}>
+              {catTotals.map(([c, v]) => (
+                <span key={c} className="mu" style={{ fontSize: 12 }}>
+                  <b style={{ color: CAT_META[c]?.[1] }}>●</b> {CAT_META[c]?.[0]} {c} ({Math.round((v / tot) * 100)}%)
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="r" style={{ margin: '10px 0 4px' }}>
           {['all', 'fixed', ...CATS].map((c) => (
             <button key={c} className={cf === c ? 's' : 'g s'} onClick={() => sc(c)}>
-              {c}
+              {CAT_META[c]?.[0] ? `${CAT_META[c][0]} ${c}` : c}
             </button>
           ))}
         </div>
+
         {list.length ? (
           list.map((e) => {
             const sp = splitOf(e)
+            const [ico, colr] = CAT_META[e.cat] || ['🧾', '#94a3b8']
+            const payerIdx = members.findIndex((m) => m.id === e.paidBy)
             return (
               <div className="c" key={e.id}>
-                <div className="r sp">
-                  <div>
-                    <b>{e.title}</b>
-                    <span className="tag">{e.cat}</span>
-                    {e.fixed && <span className="tag">fixed</span>}
+                <div className="r sp" style={{ alignItems: 'flex-start' }}>
+                  <div className="r" style={{ gap: 12, alignItems: 'center' }}>
+                    <div
+                      style={{
+                        width: 40,
+                        height: 40,
+                        borderRadius: 11,
+                        display: 'grid',
+                        placeItems: 'center',
+                        fontSize: 19,
+                        background: `color-mix(in srgb, ${colr} 18%, transparent)`,
+                        border: `1px solid color-mix(in srgb, ${colr} 40%, transparent)`,
+                      }}
+                    >
+                      {ico}
+                    </div>
+                    <div>
+                      <div>
+                        <b>{e.title}</b>
+                        <span className="tag" style={{ color: colr }}>{e.cat}</span>
+                        {e.fixed && <span className="tag">fixed</span>}
+                      </div>
+                      <div className="mu" style={{ marginTop: 3 }}>
+                        Day {dayN(e.date)} ({e.date}) · Paid by{' '}
+                        <span className="av sm" style={{ background: COL_PALETTE[Math.max(0, payerIdx) % COL_PALETTE.length] }}>
+                          {nm(e.paidBy)[0]?.toUpperCase()}
+                        </span>{' '}
+                        <b>{nm(e.paidBy)}</b>
+                      </div>
+                    </div>
                   </div>
-                  <b>{fmt(e.amt)}</b>
+                  <div style={{ textAlign: 'right' }}>
+                    <b style={{ fontSize: 17 }}>{fmt(e.amt)}</b>
+                    <div className="mu" style={{ fontSize: 11 }}>{Object.keys(sp).length} {Object.keys(sp).length === 1 ? 'person' : 'people'}</div>
+                  </div>
                 </div>
-                <div className="mu">
-                  Day {dayN(e.date)} ({e.date}) · Paid by <b>{nm(e.paidBy)}</b> · Split:{' '}
-                  {Object.entries(sp)
-                    .map(([id, v]) => `${nm(id)} (${fmt(v)})`)
-                    .join(', ')}
+
+                <div className="r" style={{ marginTop: 10, gap: 6 }}>
+                  {Object.entries(sp).map(([id, v]) => {
+                    const mIdx = members.findIndex((m) => m.id === id)
+                    return (
+                      <span key={id} className="chip">
+                        <span className="av sm" style={{ background: COL_PALETTE[Math.max(0, mIdx) % COL_PALETTE.length] }}>
+                          {nm(id)[0]?.toUpperCase()}
+                        </span>
+                        {nm(id)} <b>{fmt(v)}</b>
+                      </span>
+                    )
+                  })}
                 </div>
+
                 {!trip.closed && (me?.id === e.paidBy || admin) && (
-                  <div className="r" style={{ marginTop: 6 }}>
+                  <div className="r" style={{ marginTop: 10 }}>
                     <button className="g s" onClick={() => setModal(<ExpM x={e} />)}>
                       Edit
                     </button>
