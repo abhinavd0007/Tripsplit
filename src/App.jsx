@@ -4,7 +4,6 @@ import {
   useContext,
   useEffect,
   useId,
-
   useRef,
   useState,
 } from 'react'
@@ -28,7 +27,7 @@ import { eligible, splitOf, balances, settle } from './finance'
  *  Constants
  * ------------------------------------------------------------------ */
 
-// Plain text: <option> can't hide decorative emoji from screen readers.
+// Plain text: <option> cannot hide decorative emoji from screen readers.
 const MODES = [
   ['car', 'Car / Cab'],
   ['bus', 'Bus'],
@@ -55,6 +54,7 @@ const TABS = [
   ['ppl', 'People', '👥'],
   ['set', 'Insights & Settle', '📊'],
 ]
+const SITE_TITLE = 'TripSplit — Group trip planner & expense settlement'
 
 /* ------------------------------------------------------------------ *
  *  Small helpers
@@ -81,7 +81,7 @@ const C = (p) => collection(db, p)
 
 const cleanUpi = (v) => {
   const t = (v || '').trim()
-  if (t && !/^[\w.\-]{2,}@[A-Za-z]{2,}$/.test(t)) throw Error('UPI ID should look like name@bank')
+  if (t && !/^[\w.-]{2,}@[A-Za-z]{2,}$/.test(t)) throw Error('UPI ID should look like name@bank')
   return t
 }
 
@@ -108,8 +108,8 @@ async function mkTrip(id, trip, members, stops, exps, ttl = null) {
 async function delTrip(id, adminUid) {
   const B = 'trips/' + id
   // Delete everything except the admin's own member + uids docs first; those
-  // (and the trip) go last in one atomic batch, because rules check the
-  // pre-batch state, so isAdmin() is still true for every delete in it.
+  // (and the trip) go last in one atomic batch, because the rules evaluate the
+  // pre-batch state, so isAdmin() still holds for every delete inside it.
   const wipe = async (sub, keep = () => false) => {
     const snap = await getDocs(C(`${B}/${sub}`))
     await Promise.all(
@@ -132,51 +132,53 @@ async function delTrip(id, adminUid) {
  *  Live trip subscription
  * ------------------------------------------------------------------ */
 
-const EMPTY = { trip: null, members: [], stops: [], exps: [], err: '', ready: false }
+const EMPTY = { code: null, trip: null, members: [], stops: [], exps: [], err: '', ready: false }
 
 function useTrip(code) {
   const [s, set] = useState(EMPTY)
 
   useEffect(() => {
-    set(EMPTY)
-    if (!code) return
+    if (!code) return undefined
     const B = 'trips/' + code
+    // Every patch stamps the trip code it belongs to, so a snapshot that lands
+    // after the user has switched trips can never be read as the current one.
+    const patch = (p) =>
+      set((prev) => ({ ...(prev.code === code ? prev : EMPTY), ...p, code }))
+
     const subs = [
       onSnapshot(
         D(B),
         (d) =>
-          set((p) => ({
-            ...p,
+          patch({
             trip: d.exists() ? d.data() : null,
             err: d.exists() ? '' : 'Trip not found — check the code.',
             ready: true,
-          })),
-        (e) => set((p) => ({ ...p, err: e.message, ready: true }))
+          }),
+        (e) => patch({ err: e.message, ready: true })
       ),
       onSnapshot(C(B + '/members'), (q) =>
-        set((p) => ({ ...p, members: q.docs.map((d) => ({ id: d.id, ...d.data() })) }))
+        patch({ members: q.docs.map((d) => ({ id: d.id, ...d.data() })) })
       ),
       onSnapshot(C(B + '/stops'), (q) =>
-        set((p) => ({
-          ...p,
+        patch({
           stops: q.docs
             .map((d) => ({ id: d.id, ...d.data() }))
             .sort((a, b) => (a.ord || 0) - (b.ord || 0)),
-        }))
+        })
       ),
       onSnapshot(C(B + '/expenses'), (q) =>
-        set((p) => ({
-          ...p,
+        patch({
           exps: q.docs
             .map((d) => ({ id: d.id, ...d.data() }))
             .sort((a, b) => (b.date || '').localeCompare(a.date || '')),
-        }))
+        })
       ),
     ]
     return () => subs.forEach((f) => f())
   }, [code])
 
-  return s
+  // Derived, not reset in an effect: data for another trip reads as empty.
+  return s.code === code ? s : EMPTY
 }
 
 /* ------------------------------------------------------------------ *
@@ -255,12 +257,17 @@ function F({
 }
 
 /**
- * Accessible dialog: labelled, focus-trapped, Escape-closable, scroll-locked,
- * and it hands focus back to whatever opened it.
+ * Native <dialog> opened with showModal(), so the browser supplies the focus
+ * trap, Escape handling, background inertness and focus restore on close —
+ * all of which are easy to get subtly wrong by hand.
  */
 function Modal({ title, onSave, onClose, hideSave, saveLabel = 'Save', children }) {
-  const box = useRef(null)
+  const ref = useRef(null)
   const closeRef = useRef(onClose)
+  // close() fires a native `close` event. During teardown — including the
+  // double-invoked effect React runs under StrictMode — that is our own
+  // cleanup, not the user dismissing the dialog, so it must not bubble up.
+  const tearingDown = useRef(false)
   const titleId = useId()
   const errId = titleId + '-err'
   const [err, setErr] = useState('')
@@ -271,45 +278,28 @@ function Modal({ title, onSave, onClose, hideSave, saveLabel = 'Save', children 
   })
 
   useEffect(() => {
-    const opener = document.activeElement
-    const el = box.current
-    const focusables = () =>
-      [
-        ...(el?.querySelectorAll(
-          'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])'
-        ) || []),
-      ].filter((n) => n.offsetParent !== null)
+    const el = ref.current
+    if (!el) return undefined
+    tearingDown.current = false
+    // Browsers without <dialog> support still get a visible, usable panel.
+    if (typeof el.showModal === 'function') el.showModal()
+    else el.setAttribute('open', '')
+    el.querySelector('input,select,textarea')?.focus()
 
-    const first = el?.querySelector('input,select,textarea') || focusables()[0] || el
-    first?.focus()
+    // A click that lands on the dialog itself is a click on the backdrop.
+    const onBackdrop = (e) => {
+      if (e.target === el) closeRef.current()
+    }
+    el.addEventListener('click', onBackdrop)
 
     const prevOverflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
 
-    const onKey = (e) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation()
-        closeRef.current()
-        return
-      }
-      if (e.key !== 'Tab') return
-      const f = focusables()
-      if (f.length < 2) return
-      const a = f[0]
-      const z = f[f.length - 1]
-      if (e.shiftKey && document.activeElement === a) {
-        e.preventDefault()
-        z.focus()
-      } else if (!e.shiftKey && document.activeElement === z) {
-        e.preventDefault()
-        a.focus()
-      }
-    }
-    document.addEventListener('keydown', onKey, true)
     return () => {
-      document.removeEventListener('keydown', onKey, true)
+      tearingDown.current = true
+      el.removeEventListener('click', onBackdrop)
       document.body.style.overflow = prevOverflow
-      if (opener instanceof HTMLElement && document.contains(opener)) opener.focus()
+      if (el.open) el.close?.()
     }
   }, [])
 
@@ -326,20 +316,16 @@ function Modal({ title, onSave, onClose, hideSave, saveLabel = 'Save', children 
   }
 
   return (
-    <div
-      className="mb"
-      role="presentation"
-      onMouseDown={(e) => e.target === e.currentTarget && onClose()}
+    <dialog
+      ref={ref}
+      aria-labelledby={titleId}
+      aria-describedby={err ? errId : undefined}
+      aria-busy={busy || undefined}
+      onClose={() => {
+        if (!tearingDown.current) closeRef.current()
+      }}
     >
-      <div
-        ref={box}
-        className="mc"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        aria-describedby={err ? errId : undefined}
-        aria-busy={busy || undefined}
-      >
+      <div className="mc">
         <div className="r sp">
           <h2 id={titleId} className="mt">
             {title}
@@ -368,11 +354,11 @@ function Modal({ title, onSave, onClose, hideSave, saveLabel = 'Save', children 
           )}
         </div>
       </div>
-    </div>
+    </dialog>
   )
 }
 
-/** Copy-to-clipboard that lives in React state and announces the result. */
+/** Copy-to-clipboard that lives in React state and announces the outcome. */
 function CopyButton({ text, label, done = 'Copied!', className = 'g s', ...rest }) {
   const [state, setState] = useState('idle')
   const timer = useRef()
@@ -396,45 +382,47 @@ function CopyButton({ text, label, done = 'Copied!', className = 'g s', ...rest 
       <button type="button" className={className} onClick={copy} {...rest}>
         {state === 'done' ? done : state === 'fail' ? 'Copy failed' : label}
       </button>
-      <span className="sr" role="status">
+      <output className="sr">
         {state === 'done' ? 'Copied to clipboard' : state === 'fail' ? 'Could not copy' : ''}
-      </span>
+      </output>
     </>
   )
 }
 
+/**
+ * The SVG is decorative: the legend beside it carries every category, share
+ * and amount as real text, so screen readers get the data rather than one
+ * long aria-label they cannot navigate.
+ */
 const Donut = ({ rows, tot, fmt }) => {
-  let acc = 0
+  const segments = rows.map(([k, v], i) => {
+    const before = rows.slice(0, i).reduce((s, [, x]) => s + x, 0)
+    return {
+      k,
+      v,
+      colour: COL_PALETTE[i % COL_PALETTE.length],
+      pct: tot ? (v / tot) * 100 : 0,
+      offset: 25 - (tot ? (before / tot) * 100 : 0),
+    }
+  })
+
   return (
     <div className="r donut">
-      <svg
-        width="160"
-        height="160"
-        viewBox="0 0 42 42"
-        role="img"
-        aria-label={`Spending by category, ${fmt(tot)} total: ${
-          rows.map(([k, v]) => `${k} ${fmt(v)}`).join(', ') || 'none yet'
-        }`}
-      >
+      <svg width="160" height="160" viewBox="0 0 42 42" aria-hidden="true" focusable="false">
         <circle cx="21" cy="21" r="15.915" fill="transparent" stroke="var(--bd)" strokeWidth="5" />
-        {rows.map(([k, v], i) => {
-          const pct = tot ? (v / tot) * 100 : 0
-          const seg = (
-            <circle
-              key={k}
-              cx="21"
-              cy="21"
-              r="15.915"
-              fill="transparent"
-              stroke={COL_PALETTE[i % COL_PALETTE.length]}
-              strokeWidth="5"
-              strokeDasharray={`${pct} ${100 - pct}`}
-              strokeDashoffset={25 - acc}
-            />
-          )
-          acc += pct
-          return seg
-        })}
+        {segments.map(({ k, colour, pct, offset }) => (
+          <circle
+            key={k}
+            cx="21"
+            cy="21"
+            r="15.915"
+            fill="transparent"
+            stroke={colour}
+            strokeWidth="5"
+            strokeDasharray={`${pct} ${100 - pct}`}
+            strokeDashoffset={offset}
+          />
+        ))}
         <text x="21" y="19.5" textAnchor="middle" fill="var(--mu)" fontSize="2.6">
           Total
         </text>
@@ -442,43 +430,52 @@ const Donut = ({ rows, tot, fmt }) => {
           {fmt(tot)}
         </text>
       </svg>
+
       <ul className="plain legend" role="list">
-        {rows.map(([k, v], i) => (
+        {segments.map(({ k, v, colour, pct }) => (
           <li className="r sp" key={k}>
             <span>
               <span
                 className="swatch"
                 aria-hidden="true"
-                style={{ background: COL_PALETTE[i % COL_PALETTE.length] }}
+                style={{ background: colour }}
               />
-              {titleCase(k)} <span className="mu">({tot ? Math.round((v / tot) * 100) : 0}%)</span>
+              {titleCase(k)} <span className="mu">({Math.round(pct)}%)</span>
             </span>
             <b>{fmt(v)}</b>
           </li>
         ))}
+        <li className="r sp legendtot">
+          <span>Total</span>
+          <b>{fmt(tot)}</b>
+        </li>
       </ul>
     </div>
   )
 }
 
+/** Bars are decorative; the same figures follow as a screen-reader list. */
 const DayChart = ({ rows, fmt }) => {
   const mx = Math.max(1, ...rows.map((r) => r[1]))
   return (
-    <div
-      className="daychart"
-      role="img"
-      aria-label={`Spending by day: ${
-        rows.map(([k, v]) => `${k}, ${fmt(v)}`).join('; ') || 'none yet'
-      }`}
-    >
-      {rows.map(([k, v]) => (
-        <div className="daycol" key={k} aria-hidden="true">
-          <span className="mu tiny">{fmt(v)}</span>
-          <div className="daybar" style={{ height: Math.max(8, (v / mx) * 100) }} />
-          <span className="mu tiny">{k.slice(5)}</span>
-        </div>
-      ))}
-    </div>
+    <>
+      <div className="daychart" aria-hidden="true">
+        {rows.map(([k, v]) => (
+          <div className="daycol" key={k}>
+            <span className="mu tiny">{fmt(v)}</span>
+            <div className="daybar" style={{ height: Math.max(8, (v / mx) * 100) }} />
+            <span className="mu tiny">{k.slice(5)}</span>
+          </div>
+        ))}
+      </div>
+      <ul className="sr">
+        {rows.map(([k, v]) => (
+          <li key={k}>
+            {k}: {fmt(v)}
+          </li>
+        ))}
+      </ul>
+    </>
   )
 }
 
@@ -564,6 +561,8 @@ function NewTripModal() {
   )
 }
 
+const NO_LOOKUP = { code: '', title: '', unclaimed: [] }
+
 function JoinTripModal({ fixed }) {
   const { uid, user, closeModal, openTrip } = useT()
   const [f, s] = useState({
@@ -572,26 +571,26 @@ function JoinTripModal({ fixed }) {
     j: today(),
     upi: store('upi') || '',
   })
-  const [unclaimed, setUnclaimed] = useState([])
-  const [tripTitle, setTripTitle] = useState('')
+  const [lookup, setLookup] = useState(NO_LOOKUP)
   const [claimErr, setClaimErr] = useState('')
   const [claiming, setClaiming] = useState(false)
   const lookupCode = (fixed || f.c).trim().toUpperCase()
 
+  // Derived rather than cleared in the effect: a result for a different code
+  // simply does not match, so there is no reset-state-on-prop-change cascade.
+  const info = lookup.code === lookupCode ? lookup : NO_LOOKUP
+
   useEffect(() => {
-    if (lookupCode.length !== 6) {
-      setUnclaimed([])
-      setTripTitle('')
-      return
-    }
+    if (lookupCode.length !== 6) return undefined
     let live = true
     Promise.all([getDoc(D('trips/' + lookupCode)), getDocs(C(`trips/${lookupCode}/members`))])
       .then(([t, m]) => {
-        if (!live) return
-        setTripTitle(t.exists() ? t.data().name : '')
-        setUnclaimed(
-          t.exists() ? m.docs.filter((d) => !d.data().uid).map((d) => ({ id: d.id, ...d.data() })) : []
-        )
+        if (!live || !t.exists()) return
+        setLookup({
+          code: lookupCode,
+          title: t.data().name || '',
+          unclaimed: m.docs.filter((d) => !d.data().uid).map((d) => ({ id: d.id, ...d.data() })),
+        })
       })
       .catch(() => {})
     return () => {
@@ -640,7 +639,7 @@ function JoinTripModal({ fixed }) {
 
   return (
     <Modal
-      title={tripTitle ? `Join ${tripTitle}` : 'Join a trip'}
+      title={info.title ? `Join ${info.title}` : 'Join a trip'}
       onClose={closeModal}
       saveLabel="Join trip"
       onSave={() => finishJoin(null)}
@@ -656,11 +655,11 @@ function JoinTripModal({ fixed }) {
         />
       )}
 
-      {unclaimed.length > 0 && (
+      {info.unclaimed.length > 0 && (
         <div className="c claim">
           <p className="mu">Already added by the organiser? Pick your name:</p>
           <div className="r">
-            {unclaimed.map((m) => (
+            {info.unclaimed.map((m) => (
               <button
                 key={m.id}
                 type="button"
@@ -691,7 +690,7 @@ function JoinTripModal({ fixed }) {
       )}
 
       <F
-        l={unclaimed.length ? 'Or join as a new member — your name' : 'Your name'}
+        l={info.unclaimed.length ? 'Or join as a new member — your name' : 'Your name'}
         autoComplete="name"
         required
         v={f.u}
@@ -712,11 +711,9 @@ function JoinTripModal({ fixed }) {
 function StopModal({ id, ord }) {
   const { stops, col, ttlExtra, closeModal } = useT()
   const x = id ? stops.find((s) => s.id === id) : null
-  const [f, s] = useState(
-    x || { name: '', ord, mode: 'car', arr: '', dep: '', stay: '', notes: '' }
-  )
+  const [f, s] = useState(x || { name: '', ord, mode: 'car', arr: '', dep: '', stay: '', notes: '' })
 
-  // The stop was deleted by someone else while this dialog was open.
+  // Someone else deleted this stop while the dialog was open.
   if (id && !x) return null
 
   return (
@@ -747,7 +744,12 @@ function StopModal({ id, ord }) {
         on={(v) => s({ ...f, name: v })}
       />
       {!x && (
-        <F l="Travel mode from previous stop" v={f.mode} opts={MODES} on={(v) => s({ ...f, mode: v })} />
+        <F
+          l="Travel mode from previous stop"
+          v={f.mode}
+          opts={MODES}
+          on={(v) => s({ ...f, mode: v })}
+        />
       )}
       <F l="Planned arrival" t="datetime-local" v={f.arr} on={(v) => s({ ...f, arr: v })} />
       <F l="Planned departure" t="datetime-local" v={f.dep} on={(v) => s({ ...f, dep: v })} />
@@ -811,8 +813,7 @@ function ExpenseModal({ id }) {
       onSave={async () => {
         if (!f.title.trim()) throw Error('Enter a title for this expense.')
         if (!(total > 0)) throw Error('Enter an amount greater than zero.')
-        if (f.split === 'equal' && !f.people.length)
-          throw Error('Select at least one participant.')
+        if (f.split === 'equal' && !f.people.length) throw Error('Select at least one participant.')
         if (f.split === 'exact' && sum !== total)
           throw Error(
             `Exact shares add up to ${fmt(sum)}, but the total is ${fmt(total)}. Adjust them so they match.`
@@ -878,11 +879,11 @@ function ExpenseModal({ id }) {
       <fieldset className="fs">
         <legend>Participants</legend>
         {f.split === 'exact' && (
-          <p className={diff === 0 ? 'ok err' : 'bad err'} role="status">
+          <output className={diff === 0 ? 'ok err' : 'bad err'}>
             Allocated {fmt(sum)} of {fmt(total)}
             {diff !== 0 &&
               ` — ${diff > 0 ? 'short by' : 'over by'} ${fmt(Math.abs(diff))}. Saving is blocked until these match.`}
-          </p>
+          </output>
         )}
         {members.map((m) => {
           const ok = eligible(m, f.date)
@@ -1006,7 +1007,7 @@ function AuditModal({ memberId }) {
         <div>
           <div className="mu">Net balance</div>
           <b className={net >= 0 ? 'ok' : 'bad'}>
-            {net >= 0 ? '+' : '−'}
+            {net >= 0 ? 'is owed ' : 'owes '}
             {fmt(Math.abs(net))}
           </b>
         </div>
@@ -1039,7 +1040,7 @@ function AuditModal({ memberId }) {
                   (paid by {nm(e.paidBy)}, {e.date})
                 </span>
               </span>
-              <b className="bad">−{fmt(share)}</b>
+              <b className="bad">&minus;{fmt(share)}</b>
             </li>
           ))}
         </ul>
@@ -1100,10 +1101,17 @@ function ModalHost({ spec }) {
  * ------------------------------------------------------------------ */
 
 function RouteTab() {
-  const { trip, stops, exps, fmt, col, openModal, routeStats, onRouteStats } = useT()
-  const transportSpend = exps
-    .filter((e) => e.cat === 'transport')
-    .reduce((s, e) => s + e.amt, 0)
+  const { trip, stops, exps, fmt, col, openModal } = useT()
+
+  // Route stats belong to this screen, not to App: keeping them here means
+  // no cross-trip reset effect, and the identity check below stops the
+  // report -> setState -> re-render cycle from ever running away.
+  const [routeStats, setRouteStats] = useState(null)
+  const onStats = useCallback((s) => {
+    setRouteStats((prev) => (JSON.stringify(prev) === JSON.stringify(s) ? prev : s))
+  }, [])
+
+  const transportSpend = exps.filter((e) => e.cat === 'transport').reduce((s, e) => s + e.amt, 0)
 
   const swap = async (i, d) => {
     const a = stops[i]
@@ -1138,6 +1146,14 @@ function RouteTab() {
             const next = stops[i + 1]
             const mid = prev ? (prev.ord + s.ord) / 2 : (s.ord || 0) - 50
             const leg = routeStats?.legs?.[i - 1]
+            const meta = [
+              s.arr && 'Arrives ' + s.arr.replace('T', ' '),
+              s.dep && 'Departs ' + s.dep.replace('T', ' '),
+              s.stay,
+            ]
+              .filter(Boolean)
+              .join(' · ')
+
             return (
               <li key={s.id}>
                 {i > 0 && (
@@ -1146,9 +1162,7 @@ function RouteTab() {
                       aria-label={`Travel mode from ${prev.name} to ${s.name}`}
                       disabled={trip.closed}
                       value={s.mode || 'car'}
-                      onChange={(e) =>
-                        updateDoc(D(col('stops/' + s.id)), { mode: e.target.value })
-                      }
+                      onChange={(e) => updateDoc(D(col('stops/' + s.id)), { mode: e.target.value })}
                     >
                       {MODES.map(([k, x]) => (
                         <option key={k} value={k}>
@@ -1228,15 +1242,7 @@ function RouteTab() {
                     )}
                   </div>
 
-                  <p className="mu">
-                    {[
-                      s.arr && 'Arrives ' + s.arr.replace('T', ' '),
-                      s.dep && 'Departs ' + s.dep.replace('T', ' '),
-                      s.stay,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </p>
+                  {meta && <p className="mu">{meta}</p>}
                   {s.notes && <p className="notes">{s.notes}</p>}
                 </div>
               </li>
@@ -1247,7 +1253,7 @@ function RouteTab() {
 
       <section aria-labelledby="h-map">
         <h2 id="h-map">Live road map &amp; transit</h2>
-        <RouteMap stops={stops} onStats={onRouteStats} />
+        <RouteMap stops={stops} onStats={onStats} />
         {routeStats?.km > 0 && transportSpend > 0 && (
           <div className="c r sp">
             <span className="mu">Average transport cost per km</span>
@@ -1316,16 +1322,17 @@ function ExpensesTab() {
 
           <div className="catbar" aria-hidden="true">
             {catTotals.map(([c, v]) => (
-              <div
-                key={c}
-                style={{ width: `${(v / tot) * 100}%`, background: CAT_META[c]?.[1] }}
-              />
+              <div key={c} style={{ width: `${(v / tot) * 100}%`, background: CAT_META[c]?.[1] }} />
             ))}
           </div>
           <ul className="plain r catkey" role="list">
             {catTotals.map(([c, v]) => (
               <li key={c} className="mu tiny">
-                <span className="swatch" aria-hidden="true" style={{ background: CAT_META[c]?.[1] }} />
+                <span
+                  className="swatch"
+                  aria-hidden="true"
+                  style={{ background: CAT_META[c]?.[1] }}
+                />
                 {titleCase(c)} {Math.round((v / tot) * 100)}% ({fmt(v)})
               </li>
             ))}
@@ -1333,7 +1340,8 @@ function ExpensesTab() {
         </div>
       )}
 
-      <div className="r filters" role="group" aria-label="Filter expenses by category">
+      <fieldset className="filters">
+        <legend className="sr">Filter expenses by category</legend>
         {['all', 'fixed', ...CATS].map((c) => (
           <button
             key={c}
@@ -1345,7 +1353,7 @@ function ExpensesTab() {
             {titleCase(c)}
           </button>
         ))}
-      </div>
+      </fieldset>
 
       {list.length ? (
         <ul className="plain" role="list">
@@ -1553,10 +1561,7 @@ function SettleTab() {
   const paidTransfers = trip.paidTransfers || {}
   const tot = exps.reduce((s, e) => s + e.amt, 0)
   const perHead = members.length ? Math.round(tot / members.length) : 0
-  const maxVal = Math.max(
-    1,
-    ...members.map((m) => Math.max(b[m.id]?.paid || 0, b[m.id]?.cons || 0))
-  )
+  const maxVal = Math.max(1, ...members.map((m) => Math.max(b[m.id]?.paid || 0, b[m.id]?.cons || 0)))
 
   const groupBy = (f) => {
     const o = {}
@@ -1672,21 +1677,22 @@ function SettleTab() {
         {members.map((m) => {
           const x = b[m.id] || { paid: 0, cons: 0 }
           const n = x.paid - x.cons
+          const verdict = `${n >= 0 ? 'is owed' : 'owes'} ${fmt(Math.abs(n))}`
           return (
             <li key={m.id}>
               <button
                 type="button"
                 className="c cardbtn"
+                aria-label={`${m.name} ${verdict}. Paid ${fmt(x.paid)}, consumed ${fmt(
+                  x.cons
+                )}. Open the full ledger breakdown.`}
                 onClick={() => openModal({ type: 'audit', memberId: m.id })}
               >
                 <span className="r sp">
                   <span>
                     <b>{m.name}</b> <span className="mu tiny">why? →</span>
                   </span>
-                  <b className={n >= 0 ? 'ok' : 'bad'}>
-                    {n >= 0 ? 'is owed ' : 'owes '}
-                    {fmt(Math.abs(n))}
-                  </b>
+                  <b className={n >= 0 ? 'ok' : 'bad'}>{verdict}</b>
                 </span>
                 <span className="r sp mu">
                   <span>Paid</span>
@@ -1752,16 +1758,18 @@ function SettleTab() {
                     />
                   )}
                   {upiUrl && !done && (
-                    <a className="upi" href={upiUrl} aria-label={`Pay ${nm(p.t)} ${fmt(p.a)} via UPI`}>
+                    <a
+                      className="upi"
+                      href={upiUrl}
+                      aria-label={`Pay ${nm(p.t)} ${fmt(p.a)} via UPI`}
+                    >
                       Pay via UPI
                     </a>
                   )}
                   <button
                     type="button"
                     className="g s"
-                    aria-label={
-                      done ? `Mark ${label} as not paid` : `Mark ${label} as paid`
-                    }
+                    aria-label={done ? `Mark ${label} as not paid` : `Mark ${label} as paid`}
                     onClick={() =>
                       updateDoc(D('trips/' + code), { [`paidTransfers.${key}`]: !done })
                     }
@@ -1784,6 +1792,12 @@ function SettleTab() {
  *  App shell
  * ------------------------------------------------------------------ */
 
+/** Read ?join=CODE once, before the first paint. */
+const initialJoin = () => {
+  const j = new URLSearchParams(window.location.search).get('join')
+  return j ? j.trim().toUpperCase() : null
+}
+
 export default function App() {
   const [user, setUser] = useState(undefined)
   const [code, setCode] = useState(null)
@@ -1791,8 +1805,7 @@ export default function App() {
   const [modal, setModal] = useState(null)
   const [authErr, setAuthErr] = useState('')
   const [busy, setBusy] = useState(false)
-  const [pendingJoin, setPendingJoin] = useState(null)
-  const [routeStats, setRouteStats] = useState(null)
+  const [pendingJoin, setPendingJoin] = useState(initialJoin)
   const [trips, setTrips] = useState(() => store('ts') || [])
 
   const uid = user?.uid || null
@@ -1801,14 +1814,11 @@ export default function App() {
 
   /* --- stable callbacks ------------------------------------------- */
 
-  const closeModal = useCallback(() => setModal(null), [])
-  const openModal = useCallback((spec) => setModal(spec), [])
-
-  // Identical stats must not produce a new state object, or RouteMap's
-  // report -> setState -> re-render cycle never terminates.
-  const onRouteStats = useCallback((s) => {
-    setRouteStats((prev) => (JSON.stringify(prev) === JSON.stringify(s) ? prev : s))
+  const closeModal = useCallback(() => {
+    setModal(null)
+    setPendingJoin(null)
   }, [])
+  const openModal = useCallback((spec) => setModal(spec), [])
 
   const rememberTrip = useCallback((c, n) => {
     setTrips((prev) => {
@@ -1838,32 +1848,28 @@ export default function App() {
     [rememberTrip]
   )
 
-  /* --- effects ----------------------------------------------------- */
+  /* --- effects (external systems only, never setState) ------------- */
+
+  useEffect(() => onAuthStateChanged(auth, (u) => setUser(u || null)), [])
 
   useEffect(() => {
-    const j = new URLSearchParams(window.location.search).get('join')
-    if (j) {
-      setPendingJoin(j.trim().toUpperCase())
+    // Drop ?join=CODE from the address bar once it has been picked up.
+    if (window.location.search.includes('join=')) {
       window.history.replaceState({}, '', window.location.pathname)
     }
-    return onAuthStateChanged(auth, (u) => {
-      setUser(u || null)
-      if (u?.displayName && !store('nm')) store('nm', u.displayName)
-    })
   }, [])
 
   useEffect(() => {
-    if (user && pendingJoin) {
-      setModal({ type: 'joinTrip', fixed: pendingJoin })
-      setPendingJoin(null)
-    }
-  }, [user, pendingJoin])
+    if (user?.displayName && !store('nm')) store('nm', user.displayName)
+  }, [user])
 
-  useEffect(() => setRouteStats(null), [code])
-
+  // WCAG 2.4.2: the title has to describe the current view, not just the app.
   useEffect(() => {
-    if (code && trip?.name) rememberTrip(code, trip.name)
-  }, [code, trip?.name, rememberTrip])
+    document.title = trip?.name ? `${trip.name} — TripSplit` : SITE_TITLE
+    return () => {
+      document.title = SITE_TITLE
+    }
+  }, [trip?.name])
 
   /* --- derived ----------------------------------------------------- */
 
@@ -1883,6 +1889,10 @@ export default function App() {
     trip?.start ? Math.round((new Date(d) - new Date(trip.start)) / 864e5) + 1 : ''
   const col = (n) => 'trips/' + code + '/' + n
 
+  // An invite link opens the join dialog as soon as auth resolves. Derived,
+  // so there is no effect writing modal state on the way through.
+  const activeModal = modal ?? (user && pendingJoin ? { type: 'joinTrip', fixed: pendingJoin } : null)
+
   const ctx = {
     user,
     uid,
@@ -1899,8 +1909,6 @@ export default function App() {
     dayN,
     col,
     ttlExtra: trip?.expiresAt ? { expiresAt: trip.expiresAt } : {},
-    routeStats,
-    onRouteStats,
     openModal,
     closeModal,
     rememberTrip,
@@ -2004,19 +2012,15 @@ export default function App() {
   let body
 
   if (user === undefined) {
-    body = (
-      <p className="ld" role="status">
-        Loading…
-      </p>
-    )
+    body = <output className="ld">Loading…</output>
   } else if (!user) {
     body = (
       <div className="hero">
         <p className="pill">Collaborative group trip planner</p>
         <h1>Plan multi-stop trips together. Settle up in one tap.</h1>
         <p className="mu lede">
-          Build shared routes on a live road map, split costs fairly when friends join late or
-          leave early, and compute provably optimal settlements automatically.
+          Build shared routes on a live road map, split costs fairly when friends join late or leave
+          early, and compute provably optimal settlements automatically.
         </p>
         <div className="c herocard">
           <div className="r">
@@ -2132,18 +2136,14 @@ export default function App() {
       </>
     )
   } else if (!T.ready || !trip) {
-    body = (
-      <p className="ld" role="status">
-        Loading trip…
-      </p>
-    )
+    body = <output className="ld">Loading trip…</output>
   } else if (members.length > 0 && !me) {
     body = (
       <div className="c">
         <h1>You are not a member of this trip yet</h1>
         <p className="mu">
-          You are signed in with a different account from the one that joined. Join to view and
-          edit it.
+          You are signed in with a different account from the one that joined. Join to view and edit
+          it.
         </p>
         <div className="r">
           <button type="button" onClick={() => openModal({ type: 'joinTrip', fixed: code })}>
@@ -2214,213 +2214,11 @@ export default function App() {
 
   return (
     <Ctx.Provider value={ctx}>
-      <style>{CSS}</style>
       <a className="skip" href="#main">
         Skip to main content
       </a>
       <main id="main">{body}</main>
-      <ModalHost spec={modal} />
+      <ModalHost spec={activeModal} />
     </Ctx.Provider>
   )
 }
-
-/* ------------------------------------------------------------------ *
- *  Styles
- *
- *  Contrast notes:
- *   --pr  is only ever a solid fill behind white text   (5.2:1)
- *   --pt  is brand-coloured text on white or on a tint  (5.5:1+)
- *   --bdf is the border for form controls               (3.3:1)
- *   --bd  is decorative only (dividers, card outlines)
- * ------------------------------------------------------------------ */
-
-const CSS = `
-:root{
-  --bg:#f6f6fb; --cd:#fff; --tx:#16162b; --mu:#4f4f63;
-  --pr:#c2410c; --pt:#9a3412;
-  --bd:#dcdce8; --bdf:#8c8ca4;
-  --ok:#15803d; --okt:#0f5132;
-  --bad:#b91c1c; --badt:#991b1b;
-  color-scheme:light dark;
-}
-@media(prefers-color-scheme:dark){:root{
-  --bg:#0c0d10; --cd:#16181d; --tx:#f3f4f6; --mu:#a7aebb;
-  --pr:#9a3412; --pt:#ff9478;
-  --bd:#2a2e39; --bdf:#6b7280;
-  --ok:#4ade80; --okt:#86efac;
-  --bad:#f87171; --badt:#fca5a5;
-}}
-
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--tx);
-  font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-#main{max-width:960px;margin:0 auto;padding:16px 18px 90px}
-
-h1{font-size:24px;margin:6px 0;color:var(--tx)}
-h2{font-size:16px;margin:18px 0 8px;color:var(--tx)}
-h3{font-size:14px;margin:14px 0 6px;color:var(--tx)}
-p{margin:4px 0}
-
-/* visually hidden, still announced */
-.sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;
-  clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap;border:0}
-.skip{position:absolute;left:8px;top:-60px;z-index:3000;padding:10px 14px;border-radius:8px;
-  background:var(--cd);color:var(--tx);border:1px solid var(--bdf);
-  text-decoration:none;font-weight:600;transition:top .15s ease}
-.skip:focus{top:8px}
-
-.plain{list-style:none;margin:0;padding:0}
-.rows>li{padding:6px 0;border-bottom:1px solid var(--bd)}
-
-/* ---- landing ---- */
-.hero{text-align:center;padding:56px 12px 24px;animation:fadeIn .35s ease}
-.hero h1{font-size:34px;max-width:560px;margin:14px auto;line-height:1.15}
-.lede{max-width:480px;margin:0 auto 20px;font-size:15px}
-.pill{display:inline-block;padding:5px 12px;border-radius:99px;font-size:13px;font-weight:600;
-  background:color-mix(in srgb,var(--pr) 15%,transparent);color:var(--pt)}
-.herocard{max-width:460px;margin:0 auto;padding:18px}
-.herocard .r{justify-content:center}
-.grow{flex:1}
-.demoRow{margin-top:14px;text-align:center}
-
-/* ---- layout ---- */
-.grid2{display:grid;grid-template-columns:1fr;gap:14px}
-@media(min-width:740px){.grid2{grid-template-columns:1fr 1fr}}
-.c{background:var(--cd);border:1px solid var(--bd);border-radius:14px;padding:14px;margin:8px 0;
-  animation:slideUp .25s ease both;transition:border-color .16s ease}
-.c:hover{border-color:color-mix(in srgb,var(--pr) 45%,var(--bd))}
-.r{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.sp{justify-content:space-between}
-.top{align-items:flex-start}
-.actions{margin:12px 0}
-.totals{gap:24px}
-.mu{color:var(--mu);font-size:13px}
-.tiny{font-size:11px}
-.big{font-size:22px}
-.big2{font-size:17px}
-.ok{color:var(--ok)}
-.bad{color:var(--bad)}
-.err{margin-top:8px;font-size:13px}
-.struck{text-decoration:line-through}
-.ld{text-align:center;padding:60px;color:var(--mu)}
-.notes{margin-top:4px}
-
-/* ---- itinerary ---- */
-.stops>li{margin:0}
-.stopname{display:flex;align-items:center;flex-wrap:wrap;gap:4px;font-size:15px;margin:0}
-.pin{display:inline-grid;place-items:center;width:22px;height:22px;border-radius:50%;
-  background:var(--pr);color:#fff;font-size:12px;font-weight:700;margin-right:8px}
-.leg{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:4px 14px;
-  border-left:3px dashed var(--pr);margin-left:18px}
-.leg select{width:auto}
-.tag{font-size:11px;border-radius:6px;padding:2px 7px;margin-left:6px;
-  background:color-mix(in srgb,var(--tx) 9%,transparent);color:var(--tx)}
-.tag.ok{background:color-mix(in srgb,var(--ok) 16%,transparent);color:var(--okt)}
-
-/* ---- expenses ---- */
-.expmain{gap:12px;align-items:center}
-.expt{display:flex;align-items:center;flex-wrap:wrap;gap:2px;font-size:15px;margin:0}
-.catico{width:40px;height:40px;border-radius:11px;display:grid;place-items:center;font-size:19px;
-  flex:none}
-.amtcol{text-align:right}
-.filters{margin:10px 0 4px}
-.chips{gap:6px;margin-top:10px}
-.catbar{display:flex;height:8px;border-radius:99px;overflow:hidden;gap:2px;
-  background:var(--bd);margin-top:10px}
-.catbar>div{transition:width .4s ease}
-.catkey{gap:12px;margin-top:8px}
-.swatch{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;
-  vertical-align:middle}
-.av{display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;
-  color:#fff;font-size:11px;font-weight:700;vertical-align:middle;flex:none}
-.av.sm{width:16px;height:16px;font-size:10px}
-.chip{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:99px;
-  background:color-mix(in srgb,var(--tx) 6%,transparent);border:1px solid var(--bd);font-size:12px}
-
-/* ---- charts ---- */
-.donut{gap:24px;justify-content:center}
-.legend{flex:1;min-width:160px}
-.legend li{margin:6px 0}
-.daychart{display:flex;align-items:flex-end;gap:12px;height:150px;padding-top:22px}
-.daycol{flex:1;display:flex;flex-direction:column;align-items:center;gap:6px}
-.daybar{width:100%;max-width:34px;border-radius:6px 6px 2px 2px;
-  background:linear-gradient(180deg,var(--pr),#9f1239);transition:height .4s ease}
-.track{display:block;height:7px;background:var(--bd);border-radius:99px;overflow:hidden;margin-top:4px}
-.fill{display:block;height:100%;border-radius:99px;transition:width .4s ease}
-.okbg{background:#0f766e}.shbg{background:#4f46e5}
-
-/* ---- settle ---- */
-.cardbtn{display:block;width:100%;text-align:left;font:inherit;color:inherit;cursor:pointer;
-  background:var(--cd);border:1px solid var(--bd);border-radius:14px;padding:14px;margin:8px 0}
-.cardbtn:hover:not(:disabled){transform:none;opacity:1;
-  border-color:color-mix(in srgb,var(--pr) 45%,var(--bd))}
-.cardbtn .r{margin-top:6px}
-.amt-due{color:var(--pt)}
-.joincode{color:var(--pt);letter-spacing:2px}
-[data-done]{opacity:.6}
-.upi{display:inline-block;padding:7px 12px;border-radius:8px;font-size:13px;font-weight:600;
-  text-decoration:none;background:color-mix(in srgb,var(--pr) 16%,transparent);color:var(--pt)}
-
-/* ---- map ---- */
-.mapwrap{border-radius:14px;overflow:hidden;border:1px solid var(--bd);background:var(--cd)}
-.mapfoot{padding:8px 12px;border-top:1px solid var(--bd)}
-.mapfoot .empty{text-align:center;padding:2px}
-@media(prefers-color-scheme:dark){
-  .leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) brightness(.92) contrast(.9)}
-}
-
-/* ---- controls ---- */
-button{background:var(--pr);color:#fff;border:0;border-radius:9px;padding:9px 14px;
-  font:inherit;font-weight:600;min-height:38px;cursor:pointer;
-  transition:transform .12s ease,opacity .15s ease}
-button:hover:not(:disabled){opacity:.92;transform:translateY(-1px)}
-button:active:not(:disabled){transform:scale(.97)}
-button:disabled{opacity:.55;cursor:not-allowed}
-button.g{background:transparent;color:var(--tx);border:1px solid var(--bdf)}
-button.g:hover:not(:disabled){background:color-mix(in srgb,var(--tx) 7%,transparent)}
-button.s{padding:7px 11px;font-size:13px;min-height:32px}
-button.danger{color:var(--bad);border-color:var(--bad)}
-
-input,select,textarea{width:100%;padding:9px;border:1px solid var(--bdf);border-radius:8px;
-  background:var(--cd);color:var(--tx);font:inherit}
-input:focus,select:focus,textarea:focus{outline:none;border-color:var(--pr)}
-.f{margin-bottom:2px}
-label{display:block;font-size:13px;color:var(--mu);margin:8px 0 3px}
-.req{color:var(--bad)}
-.hint{margin:4px 0 0}
-.fs{border:1px solid var(--bd);border-radius:10px;padding:10px 12px;margin:12px 0 0}
-.fs legend{font-size:13px;color:var(--mu);padding:0 4px}
-.pp{display:flex;gap:8px;align-items:center;margin:4px 0}
-.pp input[type=checkbox]{width:auto;min-width:18px;min-height:18px}
-.pp label{margin:0}
-.pp .amt{width:100px}
-[data-off]{opacity:.55}
-
-.tabs{position:sticky;top:0;background:var(--bg);display:flex;gap:6px;padding:10px 0;
-  z-index:5;overflow-x:auto}
-.tabs button{background:var(--cd);color:var(--tx);border:1px solid var(--bdf);white-space:nowrap}
-.tabs button.on{background:var(--pr);color:#fff;border-color:var(--pr)}
-
-button:focus-visible,a:focus-visible,[tabindex]:focus-visible{outline:3px solid var(--tx);
-  outline-offset:2px}
-input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--tx);
-  outline-offset:1px;border-color:var(--pr)}
-
-/* ---- dialog ---- */
-.mb{position:fixed;inset:0;background:rgba(0,0,0,.65);backdrop-filter:blur(3px);
-  display:flex;align-items:flex-end;justify-content:center;z-index:2000}
-.mc{background:var(--cd);width:100%;max-width:560px;max-height:92vh;overflow:auto;
-  border-radius:16px 16px 0 0;padding:16px;animation:slideUp .22s ease}
-@media(min-width:600px){.mb{align-items:center}.mc{border-radius:16px}}
-.mt{font-size:17px;margin:0}
-.mact{margin-top:14px;justify-content:flex-end}
-.claim{margin-top:10px}
-
-@keyframes fadeIn{from{opacity:0}to{opacity:1}}
-@keyframes slideUp{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
-@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
-@media(forced-colors:active){
-  .c,.cardbtn,.chip,.mc{border:1px solid CanvasText}
-  .tabs button.on{forced-color-adjust:none;background:Highlight;color:HighlightText}
-}
-`

@@ -1,6 +1,19 @@
+/**
+ * All money is handled in integer minor units (paise / cents). Nothing in this
+ * file touches floating-point currency, so every split, balance and transfer
+ * is exactly reproducible on every device.
+ */
+
+/** True if member `m` was on the trip on ISO date `d`. */
 export const eligible = (m, d) =>
   (!d || !m.joined || d >= m.joined) && (!m.left || !d || d <= m.left)
 
+/**
+ * Per-person share of one expense, in minor units.
+ * Equal splits distribute the indivisible remainder one unit at a time across
+ * participant IDs in sorted order, so the result is deterministic and the
+ * shares always add back up to the exact total.
+ */
 export function splitOf(e) {
   if (e.split === 'exact') return e.exact || {}
   const w = [...new Set(e.people || [])].sort()
@@ -12,6 +25,7 @@ export function splitOf(e) {
   return o
 }
 
+/** `{ [memberId]: { paid, cons } }`. Net paid-minus-consumed always sums to 0. */
 export function balances(members, exps) {
   const b = {}
   members.forEach((m) => (b[m.id] = { paid: 0, cons: 0 }))
@@ -24,15 +38,22 @@ export function balances(members, exps) {
   return b
 }
 
+/**
+ * Largest-debtor-to-largest-creditor matching. Always valid and never more
+ * than N-1 transfers, but not always the minimum.
+ */
 export function greedySettle(netList) {
-  const cr = [], db = [], out = []
+  const cr = [],
+    db = [],
+    out = []
   netList.forEach(([id, n]) => {
     if (n > 0) cr.push({ id, a: n })
     else if (n < 0) db.push({ id, a: -n })
   })
   cr.sort((x, y) => y.a - x.a)
   db.sort((x, y) => y.a - x.a)
-  let i = 0, j = 0
+  let i = 0,
+    j = 0
   while (i < db.length && j < cr.length) {
     const a = Math.min(db[i].a, cr[j].a)
     out.push({ f: db[i].id, t: cr[j].id, a })
@@ -42,7 +63,12 @@ export function greedySettle(netList) {
   return out
 }
 
-// Bitmask DP: partitions up to 16 non-zero balances into the maximum number of zero-sum subgroups
+/**
+ * Bitmask DP over the non-zero balances: partitions them into the maximum
+ * number K of disjoint zero-sum subgroups, which makes N - K the true minimum
+ * number of transfers. O(N * 2^N), so it is capped at 16 participants and
+ * returns null above that, where callers fall back to greedy.
+ */
 export function settleGroups(net) {
   const n = net.length
   if (n > 16 || n === 0) return null
@@ -50,6 +76,7 @@ export function settleGroups(net) {
   const sum = new Float64Array(N)
   const dp = new Int8Array(N)
   const prev = new Int32Array(N)
+
   for (let m = 1; m < N; m++) {
     const i = 31 - Math.clz32(m & -m)
     sum[m] = sum[m & (m - 1)] + net[i][1]
@@ -67,8 +94,11 @@ export function settleGroups(net) {
     }
     dp[m] = best + (sum[m] === 0 ? 1 : 0)
   }
+
+  // Walk the chain back, cutting at every zero-sum prefix mask.
   const groups = []
-  let m = N - 1, last = N - 1
+  let m = N - 1,
+    last = N - 1
   while (m) {
     m = prev[m]
     if (sum[m] === 0) {
@@ -79,6 +109,7 @@ export function settleGroups(net) {
   return groups.map((g) => net.filter((_, i) => (g >> i) & 1))
 }
 
+/** `{ optimal, greedyCount, optimalCount }` — `optimal` is the plan to show. */
 export function settle(members, exps) {
   const b = balances(members, exps)
   const net = members
