@@ -23,7 +23,7 @@ service cloud.firestore {
       return signedIn() &&
         get(/databases/$(database)/documents/trips/$(tripId)/members/$(myMemberId(tripId))).data.role == 'admin';
     }
-    // FIX 2: tolerate trips that have no `closed` field (treated as open)
+    // Tolerate trips that have no `closed` field (treated as open).
     function isOpen(tripId) {
       return get(/databases/$(database)/documents/trips/$(tripId)).data.get('closed', false) == false;
     }
@@ -48,17 +48,19 @@ service cloud.firestore {
       match /members/{memberId} {
         allow read: if signedIn();
         allow create: if signedIn() && (
-          // FIX 1: getAfter (not get) so the trip created in the same batch is visible
+          // getAfter (not get) so a trip created in the same batch is visible.
           getAfter(/databases/$(database)/documents/trips/$(tripId)).data.createdBy == request.auth.uid ||
           (isAdmin(tripId) && request.resource.data.uid == null && request.resource.data.role == 'member') ||
           (memberId == request.auth.uid && request.resource.data.uid == request.auth.uid && request.resource.data.role == 'member')
         );
         allow update: if isAdmin(tripId) || (
+          // Claiming an unclaimed profile: may only set uid (and optionally upi).
           signedIn() &&
           resource.data.uid == null &&
           request.resource.data.uid == request.auth.uid &&
           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['uid', 'upi'])
         ) || (
+          // Members may edit only their own UPI handle.
           isMember(tripId) &&
           resource.data.uid == request.auth.uid &&
           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['upi'])
