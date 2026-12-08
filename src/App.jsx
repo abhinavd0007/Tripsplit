@@ -1392,8 +1392,21 @@ export default function App() {
         </button>
       </>
     )
-  } else if (!T.ready || !trip) {
+    } else if (!T.ready || !trip) {
     body = <div className="ld">Loading trip…</div>
+  } else if (members.length > 0 && !me) {
+    body = (
+      <div className="c">
+        <b>You're not a member of this trip yet.</b>
+        <div className="mu" style={{ margin: '6px 0 10px' }}>
+          You're signed in as a different account than the one that joined. Join to view and edit.
+        </div>
+        <div className="r">
+          <button onClick={() => setModal(<JoinTrip fixed={code} />)}>Join this trip</button>
+          <button className="g" onClick={() => setCode(null)}>← Back</button>
+        </div>
+      </div>
+    )
   } else {
     const tabs = [
       ['route', '🗺️ Route'],
