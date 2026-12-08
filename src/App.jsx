@@ -304,25 +304,46 @@ export default function App() {
             <div><div className="mu">Total trip cost</div><b style={{ fontSize: 22 }}>{fmt(tot)}</b></div>
             <div><div className="mu">Avg. per-person spend</div><b style={{ fontSize: 22 }}>{fmt(members.length ? Math.round(tot / members.length) : 0)}</b></div>
           </div>
-          {admin && (
-            <div className="r">
-              <button onClick={() => updateDoc(D('trips/' + code), { closed: !trip.closed })}>
-                {trip.closed ? 'Reopen trip' : 'Close trip & finalise'}
-              </button>
-              <button
-                className="g"
-                style={{ color: 'var(--bad)', borderColor: 'var(--bad)' }}
-                onClick={async () => {
-                  if (!window.confirm(`Permanently delete "${trip.name}" for everyone?`)) return
-                  await delTrip(code)
-                  store('ts', (store('ts') || []).filter((x) => x.c !== code))
-                  setCode(null)
-                }}
-              >
-                Delete trip
-              </button>
-            </div>
-          )}
+          <div className="r">
+            <button className="g" onClick={(ev) => {
+              const lines = [
+                `🧭 ${trip.name} — Settlement (${fmt(tot)} total, ${fmt(members.length ? Math.round(tot / members.length) : 0)}/person)`,
+                ...(pl.length ? pl.map((p) => `• ${nm(p.f)} pays ${nm(p.t)}: ${fmt(p.a)}`) : ['All settled!'])
+              ].join('\n')
+              navigator.clipboard?.writeText(lines)
+              const b = ev.currentTarget; b.textContent = 'Copied!'; setTimeout(() => (b.textContent = 'Copy summary'), 1500)
+            }}>Copy summary</button>
+
+            <button className="g" onClick={() => {
+              const rows = [['Date', 'Title', 'Category', 'Paid By', 'Amount', 'Split', 'Fixed'],
+                ...exps.map((e) => [e.date, `"${e.title.replace(/"/g, '""')}"`, e.cat, `"${nm(e.paidBy)}"`, (e.amt / 100).toFixed(2), e.split, e.fixed ? 'Yes' : 'No'])]
+              const a = Object.assign(document.createElement('a'), {
+                href: URL.createObjectURL(new Blob([rows.map((r) => r.join(',')).join('\n')], { type: 'text/csv' })),
+                download: `${trip.name.replace(/\s+/g, '_')}_expenses.csv`
+              })
+              a.click()
+            }}>Export CSV</button>
+
+            {admin && (
+              <>
+                <button onClick={() => updateDoc(D('trips/' + code), { closed: !trip.closed })}>
+                  {trip.closed ? 'Reopen trip' : 'Close trip & finalise'}
+                </button>
+                <button
+                  className="g"
+                  style={{ color: 'var(--bad)', borderColor: 'var(--bad)' }}
+                  onClick={async () => {
+                    if (!window.confirm(`Permanently delete "${trip.name}" for everyone?`)) return
+                    await delTrip(code)
+                    store('ts', (store('ts') || []).filter((x) => x.c !== code))
+                    setCode(null)
+                  }}
+                >
+                  Delete trip
+                </button>
+              </>
+            )}
+          </div>
         </div>
         <h2>{trip.closed ? 'Final' : 'Live'} balances</h2>
         <div className="c"><table><thead><tr><th>Person</th><th>Paid</th><th>Consumed</th><th>Net</th></tr></thead><tbody>
