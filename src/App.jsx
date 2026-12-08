@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import {
   doc,
   collection,
@@ -14,6 +14,7 @@ import {
 import { db, auth, getUid, signInGoogle, logOut, onAuthStateChanged } from './firebase'
 import RouteMap from './RouteMap'
 import { eligible, splitOf, balances, settle } from './finance'
+
 
 const MODES = [
   ['car', '🚗 Car / Cab'],
@@ -124,21 +125,20 @@ function useTrip(code) {
 }
 
 function F({ l, t = 'text', v, on, p, opts, ta }) {
+  const id = useId()
   return (
     <>
-      <label>{l}</label>
+      <label htmlFor={id}>{l}</label>
       {opts ? (
-        <select value={v} onChange={(e) => on(e.target.value)}>
+        <select id={id} value={v} onChange={(e) => on(e.target.value)}>
           {opts.map(([k, x]) => (
-            <option key={k} value={k}>
-              {x}
-            </option>
+            <option key={k} value={k}>{x}</option>
           ))}
         </select>
       ) : ta ? (
-        <textarea rows={2} value={v} placeholder={p} onChange={(e) => on(e.target.value)} />
+        <textarea id={id} rows={2} value={v} placeholder={p} onChange={(e) => on(e.target.value)} />
       ) : (
-        <input type={t} step={t === 'number' ? '0.01' : undefined} value={v} placeholder={p} onChange={(e) => on(e.target.value)} />
+        <input id={id} type={t} step={t === 'number' ? '0.01' : undefined} value={v} placeholder={p} onChange={(e) => on(e.target.value)} />
       )}
     </>
   )
@@ -146,6 +146,15 @@ function F({ l, t = 'text', v, on, p, opts, ta }) {
 
 function Modal({ title, onSave, onClose, hideSave, children }) {
   const [err, setErr] = useState(''), [busy, setBusy] = useState(false)
+  const dialogRef = useState(() => ({ current: null }))[0]
+
+  useEffect(() => {
+    const el = dialogRef.current
+    if (!el) return
+    const focusable = el.querySelector('input,select,textarea,button:not(.g)') || el.querySelector('button')
+    focusable?.focus()
+  }, [dialogRef])
+
   const go = async () => {
     setErr('')
     setBusy(true)
@@ -157,27 +166,44 @@ function Modal({ title, onSave, onClose, hideSave, children }) {
     }
     setBusy(false)
   }
+
   return (
-    <div className="mb" onClick={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="mc">
+    <div
+      className="mb"
+      onClick={(e) => e.target === e.currentTarget && onClose()}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          e.stopPropagation()
+          onClose()
+        }
+      }}
+    >
+      <div
+        ref={dialogRef}
+        className="mc"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        tabIndex={-1}
+      >
         <div className="r sp">
           <b style={{ fontSize: 17 }}>{title}</b>
-          <button className="g s" onClick={onClose}>
+          <button type="button" className="g s" aria-label="Close dialog" onClick={onClose}>
             ✕
           </button>
         </div>
         {children}
         {err && (
-          <div className="bad" style={{ marginTop: 8 }}>
+          <div className="bad" role="alert" style={{ marginTop: 8 }}>
             {err}
           </div>
         )}
         <div className="r">
-          <button className="g" onClick={onClose}>
+          <button type="button" className="g" onClick={onClose}>
             {hideSave ? 'Close' : 'Cancel'}
           </button>
           {!hideSave && (
-            <button disabled={busy} onClick={go}>
+            <button type="button" disabled={busy} onClick={go}>
               {busy ? 'Saving…' : 'Save'}
             </button>
           )}
@@ -191,7 +217,13 @@ const Donut = ({ rows, tot, fmt }) => {
   let acc = 0
   return (
     <div className="r" style={{ gap: 24, justifyContent: 'center' }}>
-      <svg width="160" height="160" viewBox="0 0 42 42">
+      <svg
+        width="160"
+        height="160"
+        viewBox="0 0 42 42"
+        role="img"
+        aria-label={`Spending by category: ${rows.map(([k, v]) => `${k} ${fmt(v)}`).join(', ') || 'none'}`}
+      >
         <circle cx="21" cy="21" r="15.915" fill="transparent" stroke="var(--bd)" strokeWidth="5" />
         {rows.map(([k, v], i) => {
           const pct = tot ? (v / tot) * 100 : 0
@@ -456,7 +488,7 @@ export default function App() {
                 </button>
               ))}
             </div>
-            {claimErr && <div className="bad" style={{ marginTop: 8 }}>{claimErr}</div>}
+            {claimErr && <div className="bad" role="alert" style={{ marginTop: 8 }}>{claimErr}</div>}
           </div>
         )}
         <F l={unclaimed.length ? 'Or join as a new member — your name' : 'Your name'} v={f.u} on={(v) => s({ ...f, u: v })} />
@@ -600,20 +632,20 @@ export default function App() {
                     {!trip.closed && (
                       <div className="r">
                         {i > 0 && (
-                          <button className="g s" onClick={() => swap(i, -1)}>
+                          <button type="button" className="g s" aria-label={`Move ${s.name} up`} onClick={() => swap(i, -1)}>
                             ↑
                           </button>
                         )}
                         {next && (
-                          <button className="g s" onClick={() => swap(i, 1)}>
+                          <button type="button" className="g s" aria-label={`Move ${s.name} down`} onClick={() => swap(i, 1)}>
                             ↓
                           </button>
                         )}
-                        <button className="g s" onClick={() => setModal(<StopM x={s} />)}>
+                        <button type="button" className="g s" onClick={() => setModal(<StopM x={s} />)}>
                           Edit
                         </button>
                         {stops.length > 2 && (
-                          <button className="g s" onClick={() => deleteDoc(D(col('stops/' + s.id)))}>
+                          <button type="button" className="g s" aria-label={`Delete stop ${s.name}`} onClick={() => deleteDoc(D(col('stops/' + s.id)))}>
                             ✕
                           </button>
                         )}
@@ -1175,7 +1207,21 @@ export default function App() {
           {members.map((m) => {
             const x = b[m.id] || { paid: 0, cons: 0 }, n = x.paid - x.cons
             return (
-              <div className="c" key={m.id} style={{ cursor: 'pointer' }} onClick={() => setModal(<AuditModal member={m} />)}>
+              <div
+                className="c"
+                key={m.id}
+                role="button"
+                tabIndex={0}
+                aria-label={`Inspect ${m.name}'s ledger breakdown`}
+                style={{ cursor: 'pointer' }}
+                onClick={() => setModal(<AuditModal member={m} />)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    setModal(<AuditModal member={m} />)
+                  }
+                }}
+              >
                 <div className="r sp">
                   <span>
                     <b>{m.name}</b> <span className="mu" style={{ fontSize: 11 }}>Why? →</span>
@@ -1226,7 +1272,7 @@ export default function App() {
                   {done && <span className="tag ok">PAID</span>}
                 </span>
                 <div className="r">
-                  <b style={{ color: 'var(--pr)' }}>{fmt(p.a)}</b>
+                  <b style={{ color: 'var(--pt)' }}>{fmt(p.a)}</b>
                   {!done && !upiUrl && (
                     <button
                       className="g s"
@@ -1248,7 +1294,7 @@ export default function App() {
                         padding: '4px 10px',
                         borderRadius: 8,
                         background: 'color-mix(in srgb, var(--pr) 16%, transparent)',
-                        color: 'var(--pr)',
+                        color: 'var(--pt)',
                         fontSize: 12,
                         fontWeight: 600,
                       }}
@@ -1317,7 +1363,7 @@ export default function App() {
             </button>
           </div>
           {authErr && (
-            <div className="bad" style={{ marginTop: 10, fontSize: 13 }}>
+            <div className="bad" role="alert" style={{ marginTop: 10, fontSize: 13 }}>
               {authErr}
             </div>
           )}
@@ -1364,7 +1410,9 @@ export default function App() {
                   Open {x.c}
                 </button>
                 <button
+                  type="button"
                   className="g s"
+                  aria-label={`Remove ${x.n || x.c} from list`}
                   title="Remove from list"
                   onClick={() => {
                     const next = l.filter((t) => t.c !== x.c)
@@ -1386,7 +1434,7 @@ export default function App() {
   } else if (T.err) {
     body = (
       <>
-        <div className="c bad">{T.err}</div>
+        <div className="c bad" role="alert">{T.err}</div>
         <button className="g" onClick={() => setCode(null)}>
           ← Back
         </button>
@@ -1422,7 +1470,7 @@ export default function App() {
           </button>
           <span className="r">
             <span className="mu">
-              Join code <b style={{ color: 'var(--pr)', letterSpacing: 2 }}>{code}</b>
+              Join code <b style={{ color: 'var(--pt)', letterSpacing: 2 }}>{code}</b>
             </span>
             <button
               className="g s"
@@ -1444,9 +1492,9 @@ export default function App() {
         <div className="mu">
           {trip.origin} → {trip.dest} · {trip.start} to {trip.end} · {cur}
         </div>
-        <div className="tabs">
+        <div className="tabs" role="tablist">
           {tabs.map(([k, x]) => (
-            <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>
+            <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>
               {x}
             </button>
           ))}
@@ -1457,17 +1505,17 @@ export default function App() {
   }
 
   return (
-    <div id="app">
+    <main id="app">
       <style>{CSS}</style>
       {body}
       {modal}
-    </div>
+    </main>
   )
 }
 
 const CSS = `
-:root{--bg:#f6f6fb;--cd:#fff;--tx:#1a1a2e;--mu:#6b6b80;--pr:#ff7a59;--nv:#1a1163;--bd:#e3e3ee;--ok:#16a34a;--bad:#dc2626;color-scheme:light dark}
-@media(prefers-color-scheme:dark){:root{--bg:#0c0d10;--cd:#16181d;--tx:#f3f4f6;--mu:#9ca3af;--bd:#262932;--nv:#ff7a59}}
+:root{--bg:#f6f6fb;--cd:#fff;--tx:#1a1a2e;--mu:#525266;--pr:#c2410c;--pt:#c2410c;--nv:#1a1163;--bd:#d4d4e2;--ok:#15803d;--bad:#b91c1c;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#0c0d10;--cd:#16181d;--tx:#f3f4f6;--mu:#a1a8b5;--bd:#2a2e39;--nv:#ff9478;--pr:#9a3412;--pt:#ff9478;--ok:#4ade80;--bad:#f87171}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 #app{max-width:960px;margin:0 auto;padding:16px 18px 90px}
@@ -1515,7 +1563,9 @@ label{display:block;font-size:13px;color:var(--mu);margin:8px 0 3px}
 .leg select{width:auto}
 .tag{font-size:11px;background:var(--bd);border-radius:6px;padding:2px 7px;margin-left:6px}
 
-.mb{position:fixed;inset:0;background:rgba(0,0,0,.6);backdrop-filter:blur(3px);display:flex;align-items:flex-end;justify-content:center;z-index:2000}
+.mb{position:fixed;inset:0;background:rgba(0,0,0,.65);backdrop-filter:blur(3px);display:flex;align-items:flex-end;justify-content:center;z-index:2000}
+button:focus-visible,a:focus-visible,[role="button"]:focus-visible{outline:3px solid var(--tx);outline-offset:2px}
+input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--tx);outline-offset:1px;border-color:var(--pr)}
 .mc{background:var(--cd);width:100%;max-width:560px;max-height:92vh;overflow:auto;border-radius:16px 16px 0 0;padding:16px;animation:slideUp .22s ease}
 @media(min-width:600px){.mb{align-items:center}.mc{border-radius:16px}}
 .mc .r{margin-top:12px}
@@ -1524,4 +1574,5 @@ label{display:block;font-size:13px;color:var(--mu);margin:8px 0 3px}
 @media(prefers-color-scheme:dark){.leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) brightness(.92) contrast(.9)}}
 @keyframes fadeIn{from{opacity:0}to{opacity:1}}
 @keyframes slideUp{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 `
