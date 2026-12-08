@@ -134,3 +134,104 @@ Every member record stores `joined` and optional `left` ISO date strings (`YYYY-
 const eligible = (m, d) =>
   (!d || !m.joined || d >= m.joined) &&
   (!m.left || !d || d <= m.left)
+```
+Historical expenses persist their explicit `people` array and `exact` map in Firestore, ensuring future membership updates never silently alter past bills.
+
+### Deterministic Integer Rounding (`splitOf(e)`)
+All currency values are converted to integer minor units (`Math.round(amount * 100)`) upon entry—never stored or summed as IEEE-754 floating-point decimals:
+```javascript
+function splitOf(e) {
+  if (e.split === 'exact') return e.exact || {}
+  const w = [...new Set(e.people || [])].sort()
+  if (!w.length) return {}
+  const b = Math.floor(e.amt / w.length), r = e.amt - b * w.length, o = {}
+  w.forEach((id, i) => (o[id] = b + (i < r ? 1 : 0)))
+  return o
+}
+```
+
+### Greedy Minimum-Transaction Settlement (`settle(members, exps)`)
+`balances()` aggregates `paid` and `cons` per member in integer minor units. `settle()` partitions members into **creditors** (`net > 0`) and **debtors** (`net < 0`), sorts both descending by magnitude, and iteratively matches the largest debtor with the largest creditor for `Math.min(debt, credit)` until all balances reach `0`.
+
+---
+
+## 7. Tech Stack & Open-Source Libraries
+
+| Layer | Technology | Purpose |
+| :--- | :--- | :--- |
+| **Framework** | React 19, Vite | Fast client-side reactive UI with instant HMR and optimized production bundles |
+| **Styling** | Custom Responsive CSS | Zero-bloat adaptive Light/Dark theme (`prefers-color-scheme`), animations, and mobile modals |
+| **Maps & Geocoding** | `leaflet`, OpenStreetMap, Nominatim | 100% keyless interactive route map, numbered pins, and city coordinate resolution |
+| **Database & Sync** | Firebase Cloud Firestore | Real-time `onSnapshot` listeners and atomic `writeBatch` writes |
+| **Authentication** | Firebase Auth | Google OAuth (`signInWithPopup`) + Anonymous Guest Auth (`signInAnonymously`) |
+| **Hosting** | Vercel | Continuous Git-integrated production deployment |
+
+---
+
+## 8. Local Setup & Environment Variables
+
+### Prerequisites
+- Node.js 20+ and npm
+
+### 1. Clone & Install
+```bash
+git clone [https://github.com/abhinavd0007/Tripsplit.git](https://github.com/abhinavd0007/Tripsplit.git)
+cd Tripsplit
+npm install
+cp .env.example .env
+```
+
+### 2. Environment Variables (`.env.example`)
+
+| Variable | Required | Visibility | Purpose |
+| :--- | :--- | :--- | :--- |
+| `VITE_FIREBASE_API_KEY` | Yes | Public | Firebase Web API key |
+| `VITE_FIREBASE_AUTH_DOMAIN` | Yes | Public | Firebase Auth domain (`<project>.firebaseapp.com`) |
+| `VITE_FIREBASE_PROJECT_ID` | Yes | Public | Firebase Cloud Firestore project ID |
+| `VITE_FIREBASE_APP_ID` | Yes | Public | Firebase Web App ID |
+
+### 3. Firebase Setup
+1. Create a free project at [console.firebase.google.com](https://console.firebase.google.com).
+2. Enable **Cloud Firestore** in production or test mode.
+3. Under **Authentication → Sign-in method**, enable **Google** and **Anonymous**.
+4. Under **Authentication → Settings → Authorized domains**, add `localhost` and your Vercel domain.
+
+### 4. Run Locally & Verify
+```bash
+npm run dev     # Starts Vite dev server at http://localhost:5173
+npm run build   # Verifies clean production bundle
+```
+
+---
+
+## 9. Deploying to Vercel
+
+1. Push your code to a public GitHub repository (`.env` is gitignored; only `.env.example` is committed).
+2. Import the repository at [vercel.com/new](https://vercel.com/new).
+3. Add the four `VITE_FIREBASE_*` environment variables under **Project Settings → Environment Variables**.
+4. Deploy (Vite's `npm run build` and `dist` output directory are detected automatically).
+5. Copy your live `https://<your-app>.vercel.app` domain into **Firebase Console → Authentication → Settings → Authorized domains**.
+
+---
+
+## 10. Screenshots
+
+### Landing & Google / Guest Auth Gate
+![Landing & Auth Gate](/public/screenshots/home.png)
+
+### Multi-Stop Route Planner & Live Interactive Map
+![Route Planner & Live Map](/public/screenshots/route.png)
+
+### Visual Date-Aware Expense Ledger
+![Visual Expense Ledger](/public/screenshots/expenses.png)
+
+### End-of-Trip Insights & Minimized Settlement
+![Insights & Minimized Settlement](/public/screenshots/settle.png)
+
+---
+
+## 11. Security & Deterministic Money Guarantee
+
+- **No Secrets Committed:** `.env` is strictly excluded via `.gitignore`; only placeholder variable names are documented in `.env.example`.
+- **100% Deterministic Financial Math:** Zero probabilistic or AI-estimated arithmetic touches money—every split, integer remainder, running balance, and settlement transfer is computed deterministically in integer minor units (`splitOf`, `balances`, `settle`).
+- **Role-Enforced Trip Controls:** Administrative actions (`Close trip & finalise`, `Reopen trip`, `Delete trip`, role promotions, and member exit dates) are restricted to the `Trip Admin`.
